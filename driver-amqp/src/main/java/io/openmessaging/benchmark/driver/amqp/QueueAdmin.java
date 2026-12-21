@@ -18,6 +18,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.RequestOptions;
 import java.net.URI;
@@ -60,7 +61,7 @@ public final class QueueAdmin implements AutoCloseable {
             throw new IllegalArgumentException("no admin endpoints");
         }
         this.vertx = vertx;
-        this.client = vertx.createHttpClient();
+        this.client = vertx.createHttpClient(new HttpClientOptions().setMaxPoolSize(concurrency));
         this.endpoints = adminEndpoints;
         this.concurrency = concurrency;
         this.retryBudgetNanos = retryBudget.toNanos();
@@ -173,7 +174,7 @@ public final class QueueAdmin implements AutoCloseable {
                         timeoutMs,
                         id -> {
                             if (settled.compareAndSet(false, true)) {
-                                onTimeout(call, endpoint);
+                                guarded(call, endpoint, () -> onTimeout(call, endpoint));
                             }
                         });
         client.request(options)
@@ -187,7 +188,13 @@ public final class QueueAdmin implements AutoCloseable {
                         r -> {
                             if (settled.compareAndSet(false, true)) {
                                 vertx.cancelTimer(timer);
-                                onResponse(call, endpoint, (Integer) r[0], (Buffer) r[1]);
+                                guarded(
+                                        call,
+                                        endpoint,
+                                        () ->
+                                                onResponse(
+                                                        call, endpoint, (Integer) r[0],
+                                                        (Buffer) r[1]));
                             }
                         })
                 .onFailure(
@@ -199,27 +206,44 @@ public final class QueueAdmin implements AutoCloseable {
                         });
     }
 
-    private void onTimeout(Call call, String endpoint) {
-        long elapsed = System.nanoTime() - call.startNanos;
-        if (elapsed >= retryBudgetNanos) {
+    /** Whatever goes wrong while handling an attempt's outcome must still end the call. */
+    private void guarded(Call call, String endpoint, Runnable handler) {
+        try {
+            handler.run();
+        } catch (Throwable t) {
             finish(
                     call,
                     new QueueAdminException(
-                            call.rpc,
-                            call.queue,
-                            endpoint,
-                            0,
-                            "timeout",
-                            "no answer in " + TimeUnit.NANOSECONDS.toMillis(elapsed) + " ms"));
-            return;
+                            call.rpc, call.queue, endpoint, 0, "internal", String.valueOf(t)));
         }
-        retryLater(call);
     }
 
-    private void retryLater(Call call) {
+    private void onTimeout(Call call, String endpoint) {
+        long elapsed = System.nanoTime() - call.startNanos;
+        retryOrFail(
+                call,
+                new QueueAdminException(
+                        call.rpc,
+                        call.queue,
+                        endpoint,
+                        0,
+                        "timeout",
+                        "no answer in " + TimeUnit.NANOSECONDS.toMillis(elapsed) + " ms"));
+    }
+
+    /**
+     * Retries after the backoff if the next attempt would still start inside the budget, else fails
+     * with the last error, so an attempt never starts with no budget left.
+     */
+    private void retryOrFail(Call call, QueueAdminException lastError) {
         long delay = call.backoffMs;
+        long elapsed = System.nanoTime() - call.startNanos;
+        if (elapsed + TimeUnit.MILLISECONDS.toNanos(delay) >= retryBudgetNanos) {
+            finish(call, lastError);
+            return;
+        }
         call.backoffMs = Math.min(call.backoffMs * 2, MAX_BACKOFF_MS);
-        vertx.setTimer(delay, id -> attempt(call));
+        vertx.setTimer(delay, id -> guarded(call, lastError.endpoint(), () -> attempt(call)));
     }
 
     private void onResponse(Call call, String endpoint, int status, Buffer body) {
@@ -248,13 +272,11 @@ public final class QueueAdmin implements AutoCloseable {
         }
         QueueAdminException failure =
                 new QueueAdminException(call.rpc, call.queue, endpoint, status, code, message);
-        boolean retryable = status == 503 || status == 504;
-        long elapsed = System.nanoTime() - call.startNanos;
-        if (!retryable || elapsed >= retryBudgetNanos) {
+        if (status == 503 || status == 504) {
+            retryOrFail(call, failure);
+        } else {
             finish(call, failure);
-            return;
         }
-        retryLater(call);
     }
 
     private QueueAdminException unreachable(Call call, String endpoint, Throwable cause) {

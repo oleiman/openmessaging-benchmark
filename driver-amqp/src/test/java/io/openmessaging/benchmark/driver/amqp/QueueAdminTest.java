@@ -143,6 +143,45 @@ public class QueueAdminTest {
     }
 
     @Test
+    public void lastBrokerErrorWinsWhenTheBackoffWouldPassTheBudget() throws Exception {
+        FakeAdminServer s = server();
+        s.respondWith(r -> FakeAdminServer.Response.error(503, "unavailable", "no leader"));
+        // Backoffs are 100 and 200 ms: the retry at ~100 ms fits in 250 ms, the next one
+        // (~300 ms) never does, so the call must end with the 503 and not start a third attempt.
+        QueueAdminException e = failure(admin(4, 250, s.endpoint()).declare("q1"));
+
+        assertEquals(503, e.status());
+        assertEquals("unavailable", e.code());
+        assertEquals(2, s.requests().size());
+    }
+
+    @Test
+    public void errorBodyThatIsNotJsonStillFailsTheCall() throws Exception {
+        FakeAdminServer s = server();
+        s.respondWith(r -> new FakeAdminServer.Response(500, "oops"));
+        QueueAdminException e = failure(admin(4, 1000, s.endpoint()).declare("q1"));
+
+        assertEquals(500, e.status());
+        assertTrue(e.getMessage(), e.getMessage().contains("oops"));
+    }
+
+    @Test
+    public void callsInFlightAreNotCappedByTheHttpPool() throws Exception {
+        FakeAdminServer s = server();
+        s.delayAnswersBy(200);
+        QueueAdmin a = admin(12, 5000, s.endpoint());
+        List<CompletableFuture<Void>> calls = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            calls.add(a.declare("q" + i));
+        }
+        for (CompletableFuture<Void> c : calls) {
+            get(c);
+        }
+
+        assertTrue("max in flight " + s.maxInFlight(), s.maxInFlight() > 5);
+    }
+
+    @Test
     public void givesUpWhenTheBrokerNeverAnswers() throws Exception {
         FakeAdminServer s = server();
         s.delayAnswersBy(2_000);

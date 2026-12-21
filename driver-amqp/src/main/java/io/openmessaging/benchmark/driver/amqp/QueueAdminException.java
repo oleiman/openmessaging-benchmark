@@ -17,6 +17,7 @@ package io.openmessaging.benchmark.driver.amqp;
 public final class QueueAdminException extends RuntimeException {
     private final int status;
     private final String code;
+    private final String endpoint;
 
     /**
      * @param status the HTTP status, or 0 when the endpoint couldn't be reached
@@ -35,12 +36,17 @@ public final class QueueAdminException extends RuntimeException {
                                 ? ("timeout".equals(code) ? "" : code + ": ")
                                 : "HTTP " + status + " " + code + ": ")
                         + message);
+        this.endpoint = endpoint;
         this.status = status;
         this.code = code;
     }
 
     public int status() {
         return status;
+    }
+
+    public String endpoint() {
+        return endpoint;
     }
 
     public String code() {
