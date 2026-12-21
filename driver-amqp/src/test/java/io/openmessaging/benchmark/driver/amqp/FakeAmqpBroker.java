@@ -150,11 +150,14 @@ final class FakeAmqpBroker implements AutoCloseable {
     private volatile Function<Message, DeliveryState> outcome = m -> Accepted.getInstance();
     private volatile boolean holdSettlements;
     private volatile boolean ignoreDetachesAndCloses;
+    private volatile boolean ignoreAttaches;
 
     // Touched only on the context.
     private final Deque<Held> held = new ArrayDeque<>();
     private final Map<String, Deque<Message>> queues = new HashMap<>();
     private final Map<String, List<ProtonSender>> receiversByAddress = new HashMap<>();
+    /** The links the fake answered, by name. */
+    private final Map<String, ProtonLink<?>> linksByName = new HashMap<>();
 
     FakeAmqpBroker() throws Exception {
         context = vertx.getOrCreateContext();
@@ -258,6 +261,30 @@ final class FakeAmqpBroker implements AutoCloseable {
         ignoreDetachesAndCloses = true;
     }
 
+    /** From now on, never answers a client's attach. It still records the link. */
+    void ignoreAttaches() {
+        ignoreAttaches = true;
+    }
+
+    /**
+     * Closes the link named {@code linkName}, as the broker does when it ends a link: with the
+     * error {@code condition} and {@code description}, or with no error if {@code condition} is
+     * null.
+     */
+    void detachLink(String linkName, String condition, String description) {
+        onContext(
+                () -> {
+                    ProtonLink<?> link = linksByName.get(linkName);
+                    if (link == null) {
+                        throw new IllegalArgumentException("no link named " + linkName);
+                    }
+                    if (condition != null) {
+                        link.setCondition(ProtonHelper.condition(condition, description));
+                    }
+                    link.close();
+                });
+    }
+
     // ---- Records.
 
     /** Every connection the fake accepted, in the order it accepted them. */
@@ -326,6 +353,9 @@ final class FakeAmqpBroker implements AutoCloseable {
         String address = target == null ? null : target.getAddress();
         boolean refuse = address != null && refused.contains(address);
         c.links.add(record(r, true, address, refuse));
+        if (ignoreAttaches) {
+            return;
+        }
         r.setSource(r.getRemoteSource());
         if (refuse) {
             refuse(r);
@@ -337,6 +367,7 @@ final class FakeAmqpBroker implements AutoCloseable {
         r.handler((delivery, message) -> onTransfer(r, delivery, message));
         answerDetach(r, () -> c.senders.remove(r));
         c.senders.add(r);
+        linksByName.put(r.getName(), r);
         r.open();
         Integer fixed = senderCredit;
         int credit =
@@ -372,6 +403,9 @@ final class FakeAmqpBroker implements AutoCloseable {
         String address = source == null ? null : source.getAddress();
         boolean refuse = address != null && refused.contains(address);
         c.links.add(record(s, false, address, refuse));
+        if (ignoreAttaches) {
+            return;
+        }
         s.setTarget(s.getRemoteTarget());
         if (refuse) {
             refuse(s);
@@ -391,6 +425,7 @@ final class FakeAmqpBroker implements AutoCloseable {
         answerDetach(s, () -> onAddress.remove(s));
         onAddress.add(s);
         c.receivers.add(s);
+        linksByName.put(s.getName(), s);
         s.open();
     }
 

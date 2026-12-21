@@ -21,8 +21,10 @@ import static org.junit.Assert.fail;
 
 import io.vertx.core.Vertx;
 import io.vertx.proton.ProtonClientOptions;
+import io.vertx.proton.ProtonConnection;
 import io.vertx.proton.ProtonHelper;
 import io.vertx.proton.ProtonMessageHandler;
+import io.vertx.proton.ProtonReceiver;
 import io.vertx.proton.ProtonSender;
 import io.vertx.proton.ProtonServer;
 import java.net.InetAddress;
@@ -36,6 +38,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 import org.apache.qpid.proton.amqp.transport.ReceiverSettleMode;
@@ -49,7 +52,7 @@ public class ConnectionPoolTest {
     private static final ProtonMessageHandler IGNORE = (delivery, message) -> {};
 
     private Vertx vertx;
-    /** Pools first, then the fakes, so the pools close before the brokers go away. */
+    /** Pools first, then the brokers, so the pools close before the brokers go away. */
     private final List<AutoCloseable> toClose = new ArrayList<>();
 
     @Before
@@ -72,10 +75,44 @@ public class ConnectionPoolTest {
     }
 
     private ConnectionPool pool(int linksPerConnection, String... endpoints) {
+        return pool(ConnectionPool.TIMEOUT_MS, linksPerConnection, endpoints);
+    }
+
+    private ConnectionPool pool(long timeoutMs, int linksPerConnection, String... endpoints) {
         ConnectionPool p =
-                new ConnectionPool(vertx, Arrays.asList(endpoints), CONTAINER, linksPerConnection);
+                new ConnectionPool(
+                        vertx, Arrays.asList(endpoints), CONTAINER, linksPerConnection, timeoutMs);
         toClose.add(0, p);
         return p;
+    }
+
+    /**
+     * A bare vertx-proton server on 127.0.0.1, for brokers the fake can't play: it hands each
+     * connection, with the server's Vert.x, to {@code onConnect}. Returns its endpoint.
+     */
+    private String server(BiConsumer<Vertx, ProtonConnection> onConnect) throws Exception {
+        Vertx serverVertx = Vertx.vertx();
+        toClose.add(
+                () ->
+                        serverVertx
+                                .close()
+                                .toCompletionStage()
+                                .toCompletableFuture()
+                                .get(10, TimeUnit.SECONDS));
+        ProtonServer server = ProtonServer.create(serverVertx);
+        server.connectHandler(conn -> onConnect.accept(serverVertx, conn));
+        CompletableFuture<Integer> port = new CompletableFuture<>();
+        server.listen(
+                0,
+                "127.0.0.1",
+                ar -> {
+                    if (ar.succeeded()) {
+                        port.complete(ar.result().actualPort());
+                    } else {
+                        port.completeExceptionally(ar.cause());
+                    }
+                });
+        return "127.0.0.1:" + get(port);
     }
 
     /** A port on 127.0.0.1 that nothing listens on. */
@@ -149,11 +186,11 @@ public class ConnectionPoolTest {
         FakeAmqpBroker f1 = fake();
         ConnectionPool p = pool(3, f0.endpoint(), f1.endpoint());
         // All at once, so most attaches wait on a connection that is still opening.
-        List<CompletableFuture<ProtonSender>> attaches = new ArrayList<>();
+        List<CompletableFuture<AttachedLink<ProtonSender>>> attaches = new ArrayList<>();
         for (int i = 0; i < 7; i++) {
             attaches.add(p.attachSender("q" + i));
         }
-        for (CompletableFuture<ProtonSender> a : attaches) {
+        for (CompletableFuture<AttachedLink<ProtonSender>> a : attaches) {
             get(a);
         }
         assertEquals(Arrays.asList(1, 3), linkCounts(f0));
@@ -209,48 +246,27 @@ public class ConnectionPoolTest {
      */
     @Test
     public void refusalWithALaterDetachFails() throws Exception {
-        Vertx brokerVertx = Vertx.vertx();
-        toClose.add(
-                () ->
-                        brokerVertx
-                                .close()
-                                .toCompletionStage()
-                                .toCompletableFuture()
-                                .get(10, TimeUnit.SECONDS));
-        ProtonServer broker = ProtonServer.create(brokerVertx);
-        broker.connectHandler(
-                conn -> {
-                    conn.openHandler(ar -> conn.open());
-                    conn.sessionOpenHandler(session -> session.open());
-                    conn.receiverOpenHandler(
-                            r -> {
-                                r.setSource(r.getRemoteSource());
-                                r.open(); // with no target
-                                brokerVertx.setTimer(
-                                        100,
-                                        id -> {
-                                            r.setCondition(
-                                                    ProtonHelper.condition(
-                                                            "amqp:not-found",
-                                                            "no queue has that name"));
-                                            r.close();
-                                        });
-                            });
-                });
-        CompletableFuture<Integer> port = new CompletableFuture<>();
-        broker.listen(
-                0,
-                "127.0.0.1",
-                ar -> {
-                    if (ar.succeeded()) {
-                        port.complete(ar.result().actualPort());
-                    } else {
-                        port.completeExceptionally(ar.cause());
-                    }
-                });
-
-        ConnectionPool p = pool(64, "127.0.0.1:" + get(port));
-        Throwable t = failure(p.attachSender("q-absent"));
+        String endpoint =
+                server(
+                        (serverVertx, conn) -> {
+                            conn.openHandler(ar -> conn.open());
+                            conn.sessionOpenHandler(session -> session.open());
+                            conn.receiverOpenHandler(
+                                    r -> {
+                                        r.setSource(r.getRemoteSource());
+                                        r.open(); // with no target
+                                        serverVertx.setTimer(
+                                                100,
+                                                id -> {
+                                                    r.setCondition(
+                                                            ProtonHelper.condition(
+                                                                    "amqp:not-found",
+                                                                    "no queue has that name"));
+                                                    r.close();
+                                                });
+                                    });
+                        });
+        Throwable t = failure(pool(64, endpoint).attachSender("q-absent"));
         assertTrue(String.valueOf(t), t instanceof AttachRefusedException);
         assertTrue(t.getMessage(), t.getMessage().contains("amqp:not-found"));
     }
@@ -277,14 +293,135 @@ public class ConnectionPoolTest {
     }
 
     @Test
+    public void closedCompletesWhenTheConnectionDrops() throws Exception {
+        FakeAmqpBroker f = fake();
+        ConnectionPool p = pool(64, f.endpoint());
+        AttachedLink<ProtonSender> link = get(p.attachSender("q"));
+        f.dropConnectionOf(f.connections().get(0).links.get(0).name);
+        assertEquals("connection to " + f.endpoint() + " lost", get(link.closed()));
+    }
+
+    @Test
+    public void closedCompletesWhenTheBrokerDetaches() throws Exception {
+        FakeAmqpBroker f = fake();
+        ConnectionPool p = pool(64, f.endpoint());
+        AttachedLink<ProtonSender> sender = get(p.attachSender("q"));
+        AttachedLink<ProtonReceiver> receiver = get(p.attachReceiver("q", 8, IGNORE));
+        List<FakeAmqpBroker.Link> links = f.connections().get(0).links;
+        f.detachLink(links.get(0).name, "amqp:resource-deleted", "queue deleted");
+        f.detachLink(links.get(1).name, null, null);
+        assertEquals("amqp:resource-deleted: queue deleted", get(sender.closed()));
+        assertEquals("detached by the broker", get(receiver.closed()));
+        // A detach ends only its own link.
+        get(p.attachSender("q"));
+    }
+
+    @Test
+    public void closedCompletesWhenALocalCloseIsAnswered() throws Exception {
+        FakeAmqpBroker f = fake();
+        ConnectionPool p = pool(64, f.endpoint());
+        AttachedLink<ProtonSender> answered = get(p.attachSender("q"));
+        answered.context().runOnContext(v -> answered.link().close());
+        assertEquals("detached", get(answered.closed()));
+
+        // Until the broker answers, the link isn't gone, unless its connection goes first.
+        f.ignoreDetachesAndCloses();
+        AttachedLink<ProtonSender> unanswered = get(p.attachSender("q"));
+        unanswered.context().runOnContext(v -> unanswered.link().close());
+        Thread.sleep(200);
+        assertFalse(unanswered.closed().isDone());
+        p.close();
+        assertEquals("connection pool closed", get(unanswered.closed()));
+    }
+
+    /** The pool records a link's end itself, so one that ends before its caller looks is kept. */
+    @Test
+    public void closedKeepsADetachThatCameWithTheAttach() throws Exception {
+        String endpoint =
+                server(
+                        (serverVertx, conn) -> {
+                            conn.openHandler(ar -> conn.open());
+                            conn.sessionOpenHandler(session -> session.open());
+                            conn.receiverOpenHandler(
+                                    r -> {
+                                        r.setSource(r.getRemoteSource());
+                                        r.setTarget(r.getRemoteTarget());
+                                        r.open();
+                                        r.setCondition(
+                                                ProtonHelper.condition(
+                                                        "amqp:resource-deleted", "queue deleted"));
+                                        r.close();
+                                    });
+                        });
+        AttachedLink<ProtonSender> link = get(pool(64, endpoint).attachSender("q"));
+        assertEquals("amqp:resource-deleted: queue deleted", get(link.closed()));
+    }
+
+    @Test
+    public void attachTimesOutWhenTheBrokerNeverAnswers() throws Exception {
+        FakeAmqpBroker f = fake();
+        f.ignoreAttaches();
+        ConnectionPool p = pool(500, 64, f.endpoint());
+        List<CompletableFuture<?>> attaches =
+                Arrays.asList(p.attachSender("q-silent"), p.attachReceiver("q-silent", 8, IGNORE));
+        for (CompletableFuture<?> attach : attaches) {
+            String message = failure(attach).getMessage();
+            assertTrue(message, message.contains("attach to q-silent timed out"));
+            assertTrue(message, names(message, f.endpoint()));
+        }
+        // An attach that times out leaves its connection up.
+        assertEquals(1, p.connectionCount());
+    }
+
+    @Test
+    public void openTimesOutWhenTheBrokerNeverAnswers() throws Exception {
+        // It takes TCP connections into its backlog, and never says a word.
+        try (ServerSocket silent = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            String endpoint = "127.0.0.1:" + silent.getLocalPort();
+            ConnectionPool p = pool(500, 64, endpoint);
+            CompletableFuture<Void> reachable = p.checkReachable();
+            CompletableFuture<AttachedLink<ProtonSender>> attach = p.attachSender("q-waiting");
+
+            String message = failure(reachable).getMessage();
+            assertTrue(message, names(message, endpoint));
+            assertTrue(message, message.contains("timed out"));
+            message = failure(attach).getMessage();
+            assertTrue(message, message.contains("attach to q-waiting"));
+            assertTrue(message, names(message, endpoint));
+            assertTrue(message, message.contains("timed out"));
+            assertEquals(0, p.connectionCount());
+        }
+    }
+
+    @Test
+    public void attachClockStartsWhenTheAttachIsSent() throws Exception {
+        // The broker's open comes back after 300 ms, and its attach never does.
+        String endpoint =
+                server(
+                        (serverVertx, conn) -> {
+                            conn.openHandler(ar -> serverVertx.setTimer(300, id -> conn.open()));
+                            conn.sessionOpenHandler(session -> session.open());
+                            conn.receiverOpenHandler(r -> {});
+                        });
+        ConnectionPool p = pool(1000, 64, endpoint);
+        long start = System.nanoTime();
+        String message = failure(p.attachSender("q")).getMessage();
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(message, message.contains("attach to q timed out"));
+        // The open's 300 ms, then the attach's full 1,000. Timers never fire early, so this can't
+        // be less. Had the clock started as the attach waited for the open, it would be about 1,000.
+        assertTrue("failed after " + elapsedMs + " ms", elapsedMs >= 1250);
+    }
+
+    @Test
     public void attachesWaitingOnAFailedConnectionFail() throws Exception {
         String closed = "127.0.0.1:" + closedPort();
         ConnectionPool p = pool(64, closed);
-        List<CompletableFuture<ProtonSender>> attaches = new ArrayList<>();
+        List<CompletableFuture<AttachedLink<ProtonSender>>> attaches = new ArrayList<>();
         for (int i = 0; i < 3; i++) {
             attaches.add(p.attachSender("q"));
         }
-        for (CompletableFuture<ProtonSender> a : attaches) {
+        for (CompletableFuture<AttachedLink<ProtonSender>> a : attaches) {
             String message = failure(a).getMessage();
             assertTrue(message, names(message, closed));
         }
@@ -295,13 +432,17 @@ public class ConnectionPoolTest {
     public void closeAllEndsEveryConnection() throws Exception {
         FakeAmqpBroker f = fake();
         ConnectionPool p = pool(2, f.endpoint());
+        List<AttachedLink<ProtonSender>> links = new ArrayList<>();
         for (int i = 0; i < 3; i++) {
-            get(p.attachSender("q"));
+            links.add(get(p.attachSender("q")));
         }
         assertEquals(2, p.connectionCount());
         // The fake answers each close, so this ends long before the deadline.
         get(p.closeAll(60_000));
         assertEquals(0, p.connectionCount());
+        for (AttachedLink<ProtonSender> link : links) {
+            assertEquals("connection pool closed", get(link.closed()));
+        }
         assertTrue(failure(p.attachSender("q")) instanceof IllegalStateException);
     }
 
