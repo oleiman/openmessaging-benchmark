@@ -25,6 +25,8 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -37,6 +39,8 @@ public final class QueueAdmin implements AutoCloseable {
     private static final String SERVICE = "/redpanda.core.admin.v2.QueueService/";
     private static final long INITIAL_BACKOFF_MS = 100;
     private static final long MAX_BACKOFF_MS = 2_000;
+    /** The longest one attempt may wait for an answer. */
+    private static final long MAX_ATTEMPT_MS = 10_000;
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final Vertx vertx;
@@ -158,6 +162,20 @@ public final class QueueAdmin implements AutoCloseable {
             finish(call, unreachable(call, endpoint, e));
             return;
         }
+        long remainingMs =
+                TimeUnit.NANOSECONDS.toMillis(
+                        retryBudgetNanos - (System.nanoTime() - call.startNanos));
+        long timeoutMs = Math.max(1, Math.min(MAX_ATTEMPT_MS, remainingMs));
+        // Whichever of the answer, the failure and the timer comes first settles the attempt.
+        AtomicBoolean settled = new AtomicBoolean();
+        long timer =
+                vertx.setTimer(
+                        timeoutMs,
+                        id -> {
+                            if (settled.compareAndSet(false, true)) {
+                                onTimeout(call, endpoint);
+                            }
+                        });
         client.request(options)
                 .compose(
                         req -> {
@@ -165,8 +183,43 @@ public final class QueueAdmin implements AutoCloseable {
                             return req.send(Buffer.buffer(body));
                         })
                 .compose(resp -> resp.body().map(b -> new Object[] {resp.statusCode(), b}))
-                .onSuccess(r -> onResponse(call, endpoint, (Integer) r[0], (Buffer) r[1]))
-                .onFailure(t -> finish(call, unreachable(call, endpoint, t)));
+                .onSuccess(
+                        r -> {
+                            if (settled.compareAndSet(false, true)) {
+                                vertx.cancelTimer(timer);
+                                onResponse(call, endpoint, (Integer) r[0], (Buffer) r[1]);
+                            }
+                        })
+                .onFailure(
+                        t -> {
+                            if (settled.compareAndSet(false, true)) {
+                                vertx.cancelTimer(timer);
+                                finish(call, unreachable(call, endpoint, t));
+                            }
+                        });
+    }
+
+    private void onTimeout(Call call, String endpoint) {
+        long elapsed = System.nanoTime() - call.startNanos;
+        if (elapsed >= retryBudgetNanos) {
+            finish(
+                    call,
+                    new QueueAdminException(
+                            call.rpc,
+                            call.queue,
+                            endpoint,
+                            0,
+                            "timeout",
+                            "no answer in " + TimeUnit.NANOSECONDS.toMillis(elapsed) + " ms"));
+            return;
+        }
+        retryLater(call);
+    }
+
+    private void retryLater(Call call) {
+        long delay = call.backoffMs;
+        call.backoffMs = Math.min(call.backoffMs * 2, MAX_BACKOFF_MS);
+        vertx.setTimer(delay, id -> attempt(call));
     }
 
     private void onResponse(Call call, String endpoint, int status, Buffer body) {
@@ -201,9 +254,7 @@ public final class QueueAdmin implements AutoCloseable {
             finish(call, failure);
             return;
         }
-        long delay = call.backoffMs;
-        call.backoffMs = Math.min(call.backoffMs * 2, MAX_BACKOFF_MS);
-        vertx.setTimer(delay, id -> attempt(call));
+        retryLater(call);
     }
 
     private QueueAdminException unreachable(Call call, String endpoint, Throwable cause) {

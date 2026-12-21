@@ -31,8 +31,9 @@ public final class QueueAdminException extends RuntimeException {
                         + " at "
                         + endpoint
                         + ": "
-                        + (status == 0 ? code : "HTTP " + status + " " + code)
-                        + ": "
+                        + (status == 0
+                                ? ("timeout".equals(code) ? "" : code + ": ")
+                                : "HTTP " + status + " " + code + ": ")
                         + message);
         this.status = status;
         this.code = code;

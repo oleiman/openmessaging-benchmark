@@ -143,6 +143,20 @@ public class QueueAdminTest {
     }
 
     @Test
+    public void givesUpWhenTheBrokerNeverAnswers() throws Exception {
+        FakeAdminServer s = server();
+        s.delayAnswersBy(2_000);
+        long start = System.nanoTime();
+        QueueAdminException e = failure(admin(4, 500, s.endpoint()).declare("q1"));
+
+        assertEquals(0, e.status());
+        assertEquals("timeout", e.code());
+        assertTrue(e.getMessage(), e.getMessage().contains(s.endpoint()));
+        assertTrue(e.getMessage(), e.getMessage().contains("no answer in"));
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 3_000);
+    }
+
+    @Test
     public void existsMapsNotFoundToFalse() throws Exception {
         FakeAdminServer s = server();
         QueueAdmin a = admin(4, 1000, s.endpoint());
