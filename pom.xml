@@ -37,6 +37,7 @@
 		<module>driver-nats-streaming</module>
 		<module>driver-nsq</module>
 		<module>driver-jms</module>
+		<module>driver-amqp</module>
 		<module>driver-redis</module>
 		<module>package</module>
 		<module>package-minimal</module>

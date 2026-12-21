@@ -1,0 +1,83 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.openmessaging.benchmark.driver.amqp;
+
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import java.io.File;
+import java.io.IOException;
+import java.util.List;
+
+public class AmqpConfig {
+    /** "host:port", one per broker. */
+    public List<String> amqpEndpoints;
+    /** "http://host:port", one per broker. */
+    public List<String> adminEndpoints;
+
+    public String topicNamePrefix = "queue";
+    public int linksPerConnection = BrokerLimits.MAX_LINKS_PER_CONNECTION;
+    public int producerWindow = 16;
+    /** 0 means a heap-derived default, see {@link #effectiveProducerBufferBytes()}. */
+    public long producerBufferBytes = 0;
+
+    public int consumerCredit = 32;
+    public int declareConcurrency = 16;
+    public long closeTimeoutMs = 60_000;
+
+    private static final ObjectMapper mapper =
+            new ObjectMapper(new YAMLFactory())
+                    .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+
+    public static AmqpConfig read(File file) throws IOException {
+        AmqpConfig c = mapper.readValue(file, AmqpConfig.class);
+        c.validate();
+        return c;
+    }
+
+    public void validate() {
+        requireNonEmpty("amqpEndpoints", amqpEndpoints);
+        requireNonEmpty("adminEndpoints", adminEndpoints);
+        requireRange(
+                "producerWindow", producerWindow, BrokerLimits.MAX_HELD_TRANSFERS_PER_CONNECTION);
+        requireRange(
+                "consumerCredit", consumerCredit, BrokerLimits.MAX_UNSETTLED_PER_CONSUMER_CONNECTION);
+        requireRange("linksPerConnection", linksPerConnection, BrokerLimits.MAX_LINKS_PER_CONNECTION);
+        if (declareConcurrency < 1) {
+            throw new IllegalArgumentException("declareConcurrency must be at least 1");
+        }
+        if (closeTimeoutMs < 1) {
+            throw new IllegalArgumentException("closeTimeoutMs must be at least 1");
+        }
+        if (producerBufferBytes < 0) {
+            throw new IllegalArgumentException("producerBufferBytes must not be negative");
+        }
+    }
+
+    public long effectiveProducerBufferBytes() {
+        return producerBufferBytes > 0 ? producerBufferBytes : Runtime.getRuntime().maxMemory() / 8;
+    }
+
+    private static void requireNonEmpty(String name, List<String> v) {
+        if (v == null || v.isEmpty()) {
+            throw new IllegalArgumentException(name + " must list at least one endpoint");
+        }
+    }
+
+    private static void requireRange(String name, int v, int max) {
+        if (v < 1 || v > max) {
+            throw new IllegalArgumentException(name + " must be between 1 and " + max + ", got " + v);
+        }
+    }
+}

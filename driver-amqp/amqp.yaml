@@ -1,0 +1,19 @@
+name: AMQP
+driverClass: io.openmessaging.benchmark.driver.amqp.AmqpBenchmarkDriver
+
+amqpEndpoints:
+  - 127.0.0.1:5672
+  - 127.0.0.1:5673
+  - 127.0.0.1:5674
+adminEndpoints:
+  - http://127.0.0.1:9644
+  - http://127.0.0.1:9645
+  - http://127.0.0.1:9646
+
+topicNamePrefix: queue
+linksPerConnection: 64
+producerWindow: 16
+producerBufferBytes: 0
+consumerCredit: 32
+declareConcurrency: 16
+closeTimeoutMs: 60000
