@@ -136,6 +136,8 @@ Every run passed every check, with 0 publish errors.
 
 \* Runs 1 and 2 came before `run.sh` sent its first stop-all, so their growth includes OMB's recorders. Here those are taken out: 94,214 KiB, measured on their own. Without that, their summaries say 19.4 and 15.6 KiB per sender link, and 15.3 and 14.5 KiB per receiver link.
 
+The heap numbers are of two kinds. Run 3's are measured as the committed `run.sh` measures them. Runs 1 and 2 used earlier versions of `run.sh`, and their heap numbers are raw readings minus a baseline constant measured elsewhere, so they are less comparable.
+
 100 queues at 5,000 msg/s:
 
 | | run 1 | run 2 | run 3 |

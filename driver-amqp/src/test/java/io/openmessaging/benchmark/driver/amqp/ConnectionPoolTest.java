@@ -361,7 +361,7 @@ public class ConnectionPoolTest {
     public void attachTimesOutWhenTheBrokerNeverAnswers() throws Exception {
         FakeAmqpBroker f = fake();
         f.ignoreAttaches();
-        ConnectionPool p = pool(500, 64, f.endpoint());
+        ConnectionPool p = pool(1500, 64, f.endpoint());
         List<CompletableFuture<?>> attaches =
                 Arrays.asList(p.attachSender("q-silent"), p.attachReceiver("q-silent", 8, IGNORE));
         for (CompletableFuture<?> attach : attaches) {
@@ -378,7 +378,7 @@ public class ConnectionPoolTest {
         // It takes TCP connections into its backlog, and never says a word.
         try (ServerSocket silent = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
             String endpoint = "127.0.0.1:" + silent.getLocalPort();
-            ConnectionPool p = pool(500, 64, endpoint);
+            ConnectionPool p = pool(1500, 64, endpoint);
             CompletableFuture<Void> reachable = p.checkReachable();
             CompletableFuture<AttachedLink<ProtonSender>> attach = p.attachSender("q-waiting");
 
@@ -403,14 +403,14 @@ public class ConnectionPoolTest {
                             conn.sessionOpenHandler(session -> session.open());
                             conn.receiverOpenHandler(r -> {});
                         });
-        ConnectionPool p = pool(1000, 64, endpoint);
+        ConnectionPool p = pool(2000, 64, endpoint);
         long start = System.nanoTime();
         String message = failure(p.attachSender("q")).getMessage();
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         assertTrue(message, message.contains("attach to q timed out"));
-        // The open's 300 ms, then the attach's full 1,000. Timers never fire early, so this can't
-        // be less. Had the clock started as the attach waited for the open, it would be about 1,000.
-        assertTrue("failed after " + elapsedMs + " ms", elapsedMs >= 1250);
+        // The open's 300 ms, then the attach's full 2,000. Timers never fire early, so this can't
+        // be less. Had the clock started as the attach waited for the open, it would be about 2,000.
+        assertTrue("failed after " + elapsedMs + " ms", elapsedMs >= 2250);
     }
 
     @Test

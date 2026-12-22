@@ -257,14 +257,17 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         if (linksOpen > 0 || connectionsOpen > 0) {
             log.warn(
-                    "closed after {} ms with {} of {} links and {} of {} connections still open: "
-                            + "the brokers didn't answer their close in time, so the connections "
-                            + "were dropped",
+                    "closed after {} ms with {} of {} links still open{}",
                     elapsedMs,
                     linksOpen,
                     links.size(),
-                    connectionsOpen,
-                    connections);
+                    connectionsOpen > 0
+                            ? String.format(
+                                    " and %d of %d connections: the brokers didn't answer their close"
+                                            + " in time, so the connections were dropped",
+                                    connectionsOpen,
+                                    connections)
+                            : ": the brokers didn't answer their link closes in time");
         }
         if (!vertxClosed) {
             log.warn("Vert.x still closing {} ms after the driver's close began", elapsedMs);

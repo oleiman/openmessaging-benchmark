@@ -51,6 +51,7 @@ import org.junit.rules.Timeout;
 
 public class AmqpBenchmarkDriverTest {
     private static final String DECLARE = "/redpanda.core.admin.v2.QueueService/DeclareQueue";
+    private static final String GET = "/redpanda.core.admin.v2.QueueService/GetQueue";
 
     @Rule public final Timeout timeout = Timeout.seconds(60);
     @Rule public final TemporaryFolder tmp = new TemporaryFolder();
@@ -219,6 +220,11 @@ public class AmqpBenchmarkDriverTest {
                             .anyMatch(r -> DECLARE.equals(r.path) && r.body.contains(name)));
         }
         assertTrue(get(driver.validateTopicExists(queues.get(0))));
+        String queried = "\"" + queues.get(0) + "\"";
+        assertTrue(
+                "GetQueue names the queue",
+                admin.requests().stream()
+                        .anyMatch(r -> GET.equals(r.path) && r.body.contains(queried)));
 
         // As OMB does: the consumers, then the producers.
         List<Recorder> recorders = new ArrayList<>();

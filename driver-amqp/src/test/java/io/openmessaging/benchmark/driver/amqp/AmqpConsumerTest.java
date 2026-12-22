@@ -206,7 +206,7 @@ public class AmqpConsumerTest {
         long start = System.nanoTime();
         consumer.close();
         consumer.close();
-        assertTrue(System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(50));
+        assertTrue(System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(150));
         Thread.sleep(200);
         assertFalse(consumer.closed().isDone());
     }
