@@ -72,6 +72,8 @@ final class FakeAmqpBroker implements AutoCloseable {
         final List<Link> links = new CopyOnWriteArrayList<>();
         /** The client's container id, from its open. */
         volatile String container;
+        /** Whether the client sent an AMQP close, answered or not. */
+        volatile boolean closedByClient;
         volatile boolean disconnected;
 
         private final ProtonConnection connection;
@@ -151,6 +153,7 @@ final class FakeAmqpBroker implements AutoCloseable {
     private volatile boolean holdSettlements;
     private volatile boolean ignoreDetachesAndCloses;
     private volatile boolean ignoreAttaches;
+    private volatile boolean routeToReceivers;
 
     // Touched only on the context.
     private final Deque<Held> held = new ArrayDeque<>();
@@ -243,6 +246,15 @@ final class FakeAmqpBroker implements AutoCloseable {
                 });
     }
 
+    /**
+     * From now on, also queues each message a client sender sends on its link's address, as {@link
+     * #feed} does, so it goes on to the client receivers on that address. It still settles the
+     * transfer as {@link #outcome} says.
+     */
+    void routeToReceivers() {
+        routeToReceivers = true;
+    }
+
     /** Closes the TCP connection that carries the link named {@code linkName}, with no AMQP close. */
     void dropConnectionOf(String linkName) {
         for (Connection c : connections) {
@@ -332,6 +344,7 @@ final class FakeAmqpBroker implements AutoCloseable {
                 });
         conn.closeHandler(
                 ar -> {
+                    c.closedByClient = true;
                     if (!ignoreDetachesAndCloses) {
                         conn.close();
                     }
@@ -364,7 +377,7 @@ final class FakeAmqpBroker implements AutoCloseable {
         r.setTarget(target);
         r.setPrefetch(0);
         r.setAutoAccept(false);
-        r.handler((delivery, message) -> onTransfer(r, delivery, message));
+        r.handler((delivery, message) -> onTransfer(r, address, delivery, message));
         answerDetach(r, () -> c.senders.remove(r));
         c.senders.add(r);
         linksByName.put(r.getName(), r);
@@ -381,8 +394,13 @@ final class FakeAmqpBroker implements AutoCloseable {
         }
     }
 
-    private void onTransfer(ProtonReceiver r, ProtonDelivery delivery, Message message) {
+    private void onTransfer(
+            ProtonReceiver r, String address, ProtonDelivery delivery, Message message) {
         received.add(message);
+        if (routeToReceivers) {
+            queues.computeIfAbsent(address, a -> new ArrayDeque<>()).add(message);
+            pump(address);
+        }
         Held h = new Held(r, delivery, message);
         if (holdSettlements) {
             held.add(h);
