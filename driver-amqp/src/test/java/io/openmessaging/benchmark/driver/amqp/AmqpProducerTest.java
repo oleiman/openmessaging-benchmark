@@ -25,6 +25,7 @@ import io.vertx.core.Vertx;
 import io.vertx.proton.ProtonConnection;
 import io.vertx.proton.ProtonSender;
 import io.vertx.proton.ProtonServer;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -611,6 +612,53 @@ public class AmqpProducerTest {
         assertEquals(1, fake.received().size());
         assertEquals(2L * charge(fake.received().get(0)), buffer.used());
         assertFalse(p.closed().isDone());
+    }
+
+    /**
+     * Tests that a send on a closed producer fails at once, before it takes room in the buffer,
+     * while the broker has yet to answer the link's detach.
+     */
+    @Test
+    public void sendAfterCloseFailsAtOnceWithoutTakingRoom() throws Exception {
+        // The link stays attached, so only the close can fail the send.
+        fake.ignoreDetachesAndCloses();
+        ProducerBuffer buffer = new ProducerBuffer(1024);
+        AmqpProducer p = producer(16, buffer);
+        p.close();
+        // The test takes all the room, so a send that took room would wait for it here.
+        buffer.acquire(1024);
+
+        CompletableFuture<Void> late = p.sendAsync(Optional.empty(), bytes("late"));
+        assertTrue("not failed at once", late.isCompletedExceptionally());
+        Throwable t = failure(late);
+        assertTrue(String.valueOf(t), t instanceof IOException);
+        buffer.release(1024);
+        assertEquals(0, buffer.used());
+    }
+
+    /**
+     * Tests that a send waiting for room in a full buffer when its producer closes gives the room
+     * back once it gets it, and fails.
+     */
+    @Test
+    public void aSendWaitingForRoomFailsOnceTheProducerCloses() throws Exception {
+        // The link stays attached, so only the close can fail the send.
+        fake.ignoreDetachesAndCloses();
+        ProducerBuffer buffer = new ProducerBuffer(1024);
+        AmqpProducer p = producer(16, buffer);
+        // The test takes all the room, so the send waits for it.
+        buffer.acquire(1024);
+        CompletableFuture<CompletableFuture<Void>> call = new CompletableFuture<>();
+        Thread t = new Thread(() -> call.complete(p.sendAsync(Optional.empty(), new byte[100])));
+        t.setDaemon(true);
+        t.start();
+        await(() -> ProducerBufferTest.waitingForRoom(t));
+
+        p.close();
+        buffer.release(1024);
+        Throwable failure = failure(get(call));
+        assertTrue(String.valueOf(failure), failure instanceof IOException);
+        assertEquals(0, buffer.used());
     }
 
     @Test

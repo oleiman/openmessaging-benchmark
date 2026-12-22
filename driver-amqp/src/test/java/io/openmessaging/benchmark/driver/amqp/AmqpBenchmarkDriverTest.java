@@ -262,6 +262,13 @@ public class AmqpBenchmarkDriverTest {
         // The fake answers every close, so no part of the 60 s budget runs out.
         long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         assertTrue("close took " + ms + " ms", ms < 5000);
+        // OMB's producer threads go on sending until their pass over their producers ends.
+        for (BenchmarkProducer p : producers) {
+            CompletableFuture<Void> late = p.sendAsync(Optional.empty(), new byte[] {0});
+            assertTrue("a send after close didn't fail at once", late.isCompletedExceptionally());
+            Throwable t = failure(late);
+            assertTrue(String.valueOf(t), t instanceof IOException);
+        }
         awaitEveryConnectionClosed();
     }
 

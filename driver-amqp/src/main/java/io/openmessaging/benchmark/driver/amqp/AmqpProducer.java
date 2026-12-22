@@ -53,6 +53,10 @@ import org.apache.qpid.proton.message.Message;
  * settles it any other way. Once the link is gone (see {@link AttachedLink#closed()}), every
  * message it held fails, queued or unsettled.
  *
+ * <p>Once {@link #close()} has been called, on any thread, a send fails at once, without taking
+ * room in the buffer. OMB's threads go on sending on a closed producer until they end their pass
+ * over their producers, which may be after the driver has closed Vert.x.
+ *
  * <p>Threads: {@link #sendAsync} may block, so call it from OMB's threads, never from an event
  * loop. All the link's state lives on the link's context: the methods hand their work there and
  * return, and the futures complete there, unless they fail at once.
@@ -78,6 +82,11 @@ public final class AmqpProducer implements BenchmarkProducer {
      * context, and {@link #sendAsync} reads it on the caller's thread.
      */
     private volatile long linkMaxMessageBytes = Long.MAX_VALUE;
+    /**
+     * Set by {@link #close()} on the caller's thread, so that {@link #sendAsync} sees it at once,
+     * even once the context runs no more tasks.
+     */
+    private volatile boolean closeCalled;
 
     // Touched only on the context.
     /** Sends waiting for the window or credit, oldest first, each holding room in the buffer. */
@@ -111,9 +120,16 @@ public final class AmqpProducer implements BenchmarkProducer {
      * without waiting for room: over {@link BrokerLimits#MAX_MESSAGE_BYTES}, or over the link's
      * max-message-size. The producer reads that limit on the link's context just after it's made,
      * so a send made before then is checked there instead, before it queues.
+     *
+     * <p>Once {@link #close()} has been called, the send fails at once with an {@link
+     * IOException}, before it takes room. A send that was waiting for room when {@code close()} was
+     * called gives the room back once it gets it, and fails the same way.
      */
     @Override
     public CompletableFuture<Void> sendAsync(Optional<String> key, byte[] payload) {
+        if (closeCalled) {
+            return failed(producerClosed());
+        }
         Message message = Message.Factory.create();
         message.setBody(new Data(new Binary(payload)));
         message.setCreationTime(System.currentTimeMillis());
@@ -136,6 +152,12 @@ public final class AmqpProducer implements BenchmarkProducer {
             Thread.currentThread().interrupt();
             return failed(new InterruptedIOException("interrupted waiting for room in the buffer"));
         }
+        // close() may have been called while this send waited for room. If it's called after this
+        // check instead, the send queues on the context and holds its room until the link is gone.
+        if (closeCalled) {
+            buffer.release(charge);
+            return failed(producerClosed());
+        }
         Send send = new Send(message, encodedBytes, charge);
         context.runOnContext(v -> enqueue(send));
         return send.future;
@@ -149,9 +171,13 @@ public final class AmqpProducer implements BenchmarkProducer {
         return credit;
     }
 
-    /** Starts the link's detach and returns. {@link #closed()} completes once the link is gone. */
+    /**
+     * Starts the link's detach and returns. From here on, {@link #sendAsync} fails at once. {@link
+     * #closed()} completes once the link is gone.
+     */
     @Override
     public void close() {
+        closeCalled = true;
         context.runOnContext(
                 v -> {
                     if (closedReason == null && !closing) {
@@ -264,6 +290,10 @@ public final class AmqpProducer implements BenchmarkProducer {
             return "modified";
         }
         return state == null ? "settled with no outcome" : "settled as " + state.getType();
+    }
+
+    private static IOException producerClosed() {
+        return new IOException("producer closed");
     }
 
     private static IllegalArgumentException tooBig(int encodedBytes, String limit) {
