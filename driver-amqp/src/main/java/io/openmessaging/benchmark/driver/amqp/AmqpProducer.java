@@ -34,6 +34,7 @@ import org.apache.qpid.proton.amqp.messaging.Data;
 import org.apache.qpid.proton.amqp.messaging.Modified;
 import org.apache.qpid.proton.amqp.messaging.Rejected;
 import org.apache.qpid.proton.amqp.messaging.Released;
+import org.apache.qpid.proton.amqp.messaging.Target;
 import org.apache.qpid.proton.amqp.transport.DeliveryState;
 import org.apache.qpid.proton.codec.DroppingWritableBuffer;
 import org.apache.qpid.proton.message.Message;
@@ -53,9 +54,11 @@ import org.apache.qpid.proton.message.Message;
  * settles it any other way. Once the link is gone (see {@link AttachedLink#closed()}), every
  * message it held fails, queued or unsettled.
  *
- * <p>Once {@link #close()} has been called, on any thread, a send fails at once, without taking
- * room in the buffer. OMB's threads go on sending on a closed producer until they end their pass
- * over their producers, which may be after the driver has closed Vert.x.
+ * <p>Once {@link #close()} has been called, on any thread, a send throws an {@link
+ * IllegalStateException} at once, without taking room in the buffer, as Kafka's producer does
+ * after close. OMB's threads go on sending on a closed producer until they end their pass over
+ * their producers, which may be after the driver has closed Vert.x. The throw ends a thread's
+ * loop with one logged error, where a failed future would log a warning for each send left.
  *
  * <p>Threads: {@link #sendAsync} may block, so call it from OMB's threads, never from an event
  * loop. All the link's state lives on the link's context: the methods hand their work there and
@@ -74,6 +77,8 @@ public final class AmqpProducer implements BenchmarkProducer {
     private final Context context;
     private final int window;
     private final ProducerBuffer buffer;
+    /** The queue the link sends to: its target's address, set when the pool made the link. */
+    private final String queue;
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
     /** The link's credit, as the context last saw it. */
     private volatile int credit;
@@ -107,6 +112,12 @@ public final class AmqpProducer implements BenchmarkProducer {
         this.context = link.context();
         this.window = window;
         this.buffer = buffer;
+        // Read here, maybe off the context: the pool set the target as it made the link, and
+        // nothing changes it once the attach has completed.
+        this.queue =
+                sender.getTarget() instanceof Target
+                        ? ((Target) sender.getTarget()).getAddress()
+                        : null;
         // This may not be the context's thread, and a stage on a completed future runs on the
         // thread that adds it: so watch the link from its context.
         context.runOnContext(v -> start());
@@ -121,14 +132,15 @@ public final class AmqpProducer implements BenchmarkProducer {
      * max-message-size. The producer reads that limit on the link's context just after it's made,
      * so a send made before then is checked there instead, before it queues.
      *
-     * <p>Once {@link #close()} has been called, the send fails at once with an {@link
-     * IOException}, before it takes room. A send that was waiting for room when {@code close()} was
-     * called gives the room back once it gets it, and fails the same way.
+     * <p>Once {@link #close()} has been called, the send throws an {@link
+     * IllegalStateException} at once, before it takes room, as Kafka's producer does after
+     * close. A send that was waiting for room when {@code close()} was called gives the room back
+     * once it gets it, and throws the same way.
      */
     @Override
     public CompletableFuture<Void> sendAsync(Optional<String> key, byte[] payload) {
         if (closeCalled) {
-            return failed(producerClosed());
+            throw producerClosed();
         }
         Message message = Message.Factory.create();
         message.setBody(new Data(new Binary(payload)));
@@ -156,7 +168,7 @@ public final class AmqpProducer implements BenchmarkProducer {
         // check instead, the send queues on the context and holds its room until the link is gone.
         if (closeCalled) {
             buffer.release(charge);
-            return failed(producerClosed());
+            throw producerClosed();
         }
         Send send = new Send(message, encodedBytes, charge);
         context.runOnContext(v -> enqueue(send));
@@ -172,8 +184,8 @@ public final class AmqpProducer implements BenchmarkProducer {
     }
 
     /**
-     * Starts the link's detach and returns. From here on, {@link #sendAsync} fails at once. {@link
-     * #closed()} completes once the link is gone.
+     * Starts the link's detach and returns. From here on, {@link #sendAsync} throws an {@link
+     * IllegalStateException}. {@link #closed()} completes once the link is gone.
      */
     @Override
     public void close() {
@@ -292,8 +304,8 @@ public final class AmqpProducer implements BenchmarkProducer {
         return state == null ? "settled with no outcome" : "settled as " + state.getType();
     }
 
-    private static IOException producerClosed() {
-        return new IOException("producer closed");
+    private IllegalStateException producerClosed() {
+        return new IllegalStateException("producer for queue '" + queue + "' is closed");
     }
 
     private static IllegalArgumentException tooBig(int encodedBytes, String limit) {
