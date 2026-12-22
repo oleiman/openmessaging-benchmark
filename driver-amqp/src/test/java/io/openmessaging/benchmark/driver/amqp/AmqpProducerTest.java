@@ -248,20 +248,6 @@ public class AmqpProducerTest {
         }
     }
 
-    /** Whether {@code t} is waiting for room in {@link ProducerBuffer#acquire}. */
-    private static boolean waitingForRoom(Thread t) {
-        if (t.getState() != Thread.State.WAITING) {
-            return false;
-        }
-        for (StackTraceElement frame : t.getStackTrace()) {
-            if (frame.getClassName().equals(ProducerBuffer.class.getName())
-                    && frame.getMethodName().equals("acquire")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     @Test
     public void acceptedCompletesTheFuture() throws Exception {
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
@@ -550,7 +536,7 @@ public class AmqpProducerTest {
         t.setDaemon(true);
         t.start();
         // An unfinished call shows the block only once it is waiting for room.
-        await(() -> waitingForRoom(t));
+        await(() -> ProducerBufferTest.waitingForRoom(t));
         Thread.sleep(200);
         assertFalse("the third send returned with the buffer full", third.isDone());
 
