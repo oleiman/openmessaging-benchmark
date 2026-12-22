@@ -283,7 +283,8 @@ public final class ConnectionPool implements AutoCloseable {
         return t.getMessage() == null ? name : name + ": " + t.getMessage();
     }
 
-    private static String condition(ErrorCondition c) {
+    /** An error the broker sent, as {@code <condition>: <description>}, or that it sent none. */
+    static String condition(ErrorCondition c) {
         if (c == null || c.getCondition() == null) {
             return "no error condition";
         }

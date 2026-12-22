@@ -1,0 +1,273 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.openmessaging.benchmark.driver.amqp;
+
+import io.openmessaging.benchmark.driver.BenchmarkProducer;
+import io.vertx.core.Context;
+import io.vertx.proton.ProtonDelivery;
+import io.vertx.proton.ProtonSender;
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import org.apache.qpid.proton.amqp.Binary;
+import org.apache.qpid.proton.amqp.UnsignedLong;
+import org.apache.qpid.proton.amqp.messaging.Accepted;
+import org.apache.qpid.proton.amqp.messaging.Data;
+import org.apache.qpid.proton.amqp.messaging.Modified;
+import org.apache.qpid.proton.amqp.messaging.Rejected;
+import org.apache.qpid.proton.amqp.messaging.Released;
+import org.apache.qpid.proton.amqp.transport.DeliveryState;
+import org.apache.qpid.proton.codec.DroppingWritableBuffer;
+import org.apache.qpid.proton.message.Message;
+
+/**
+ * An OMB producer on one sender link, with at most {@code window} sends unsettled on it.
+ *
+ * <p>A send waits in the link's queue until the link has fewer than {@code window} unsettled sends
+ * and the broker's credit for one more. While it waits, its payload holds room in the worker's
+ * {@link ProducerBuffer}, which all its producers share, and the room comes back as the message
+ * goes out. Once the buffer is full, {@link #sendAsync} blocks until room frees. So publish latency
+ * includes the time a message waits here, and publish delay rises once the buffer is full.
+ *
+ * <p>A send's future completes when the broker settles it as accepted, and fails when the broker
+ * settles it any other way. Once the link is gone (see {@link AttachedLink#closed()}), every
+ * message it held fails, queued or unsettled.
+ *
+ * <p>Threads: {@link #sendAsync} may block, so call it from OMB's threads, never from an event
+ * loop. All the link's state lives on the link's context: the methods hand their work there and
+ * return, and the futures complete there.
+ */
+public final class AmqpProducer implements BenchmarkProducer {
+    private final AttachedLink<ProtonSender> link;
+    private final ProtonSender sender;
+    private final Context context;
+    private final int window;
+    private final ProducerBuffer buffer;
+    private final CompletableFuture<Void> closed = new CompletableFuture<>();
+    /** The link's credit, as the context last saw it. */
+    private volatile int credit;
+
+    // Touched only on the context.
+    /** Sends waiting for the window or credit, oldest first, each holding room in the buffer. */
+    private final Deque<Send> queued = new ArrayDeque<>();
+    /** Sends gone out that the broker hasn't settled, oldest first. */
+    private final Set<Send> unsettled = new LinkedHashSet<>();
+    /** The broker's max-message-size for the link, if it set one. */
+    private long linkMaxMessageBytes = Long.MAX_VALUE;
+    /** Set once {@link #close()} has started the detach: nothing more goes out. */
+    private boolean closing;
+    /** Why the link is gone, once it is. */
+    private String closedReason;
+
+    AmqpProducer(AttachedLink<ProtonSender> link, int window, ProducerBuffer buffer) {
+        if (window < 1) {
+            throw new IllegalArgumentException("window must be at least 1, got " + window);
+        }
+        this.link = link;
+        this.sender = link.link();
+        this.context = link.context();
+        this.window = window;
+        this.buffer = buffer;
+        // This may not be the context's thread, and a stage on a completed future runs on the
+        // thread that adds it: so watch the link from its context.
+        context.runOnContext(v -> start());
+    }
+
+    /**
+     * Sends {@code payload} as one Data section, with its creation time now. Blocks while the
+     * buffer has no room for it. The key is ignored.
+     *
+     * <p>A message that encodes to more than the broker takes fails without being sent: at once if
+     * it's over {@link BrokerLimits#MAX_MESSAGE_BYTES}, and before it queues if it's over the
+     * link's max-message-size, which only the link's context reads.
+     */
+    @Override
+    public CompletableFuture<Void> sendAsync(Optional<String> key, byte[] payload) {
+        Message message = Message.Factory.create();
+        message.setBody(new Data(new Binary(payload)));
+        message.setCreationTime(System.currentTimeMillis());
+        int encodedBytes = message.encode(new DroppingWritableBuffer());
+        if (encodedBytes > BrokerLimits.MAX_MESSAGE_BYTES) {
+            return failed(
+                    tooBig(
+                            encodedBytes,
+                            "the broker's limit of " + BrokerLimits.MAX_MESSAGE_BYTES));
+        }
+        try {
+            buffer.acquire(payload.length);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return failed(new InterruptedIOException("interrupted waiting for room in the buffer"));
+        }
+        Send send = new Send(message, encodedBytes, payload.length);
+        context.runOnContext(v -> enqueue(send));
+        return send.future;
+    }
+
+    /**
+     * The link's credit now: what the broker granted, less what has gone out since. It reads 0
+     * until the producer has started on the link's context. Safe from any thread.
+     */
+    int credit() {
+        return credit;
+    }
+
+    /** Starts the link's detach and returns. {@link #closed()} completes once the link is gone. */
+    @Override
+    public void close() {
+        context.runOnContext(
+                v -> {
+                    if (closedReason == null && !closing) {
+                        closing = true;
+                        // Not detach(): that leaves the link active on this side, and the pool
+                        // would take the broker's answer for a detach the broker started.
+                        sender.close();
+                    }
+                });
+    }
+
+    /**
+     * Completes when the link's {@link AttachedLink#closed()} does, after every message the link
+     * held has failed.
+     */
+    CompletableFuture<Void> closed() {
+        return closed;
+    }
+
+    // The rest runs on the context.
+
+    private void start() {
+        UnsignedLong max = sender.getRemoteMaxMessageSize();
+        // 0 is no limit, and so is a size past Long.MAX_VALUE, which reads as negative.
+        if (max != null && max.longValue() > 0) {
+            linkMaxMessageBytes = max.longValue();
+        }
+        // Runs now if the link is gone already. The pool completes it on this context.
+        link.closed()
+                .whenComplete((reason, t) -> linkClosed(t == null ? reason : String.valueOf(t)));
+        // Called at each flow from the broker that leaves credit, and now if there is some.
+        sender.sendQueueDrainHandler(s -> pump());
+        pump();
+    }
+
+    private void enqueue(Send send) {
+        if (closedReason != null) {
+            buffer.release(send.payloadBytes);
+            send.future.completeExceptionally(linkClosedError());
+        } else if (send.encodedBytes > linkMaxMessageBytes) {
+            buffer.release(send.payloadBytes);
+            send.future.completeExceptionally(
+                    tooBig(
+                            send.encodedBytes,
+                            "the link's max-message-size of " + linkMaxMessageBytes));
+        } else {
+            queued.add(send);
+            pump();
+        }
+    }
+
+    /** Sends the queued messages, oldest first, while the window and the credit allow. */
+    private void pump() {
+        while (closedReason == null
+                && !closing
+                && !queued.isEmpty()
+                && unsettled.size() < window
+                && !sender.sendQueueFull()) {
+            Send send = queued.poll();
+            buffer.release(send.payloadBytes);
+            unsettled.add(send);
+            sender.send(send.message, delivery -> updated(send, delivery));
+        }
+        credit = sender.getCredit();
+    }
+
+    private void updated(Send send, ProtonDelivery delivery) {
+        // Not settled yet, or failed already as the link went.
+        if (!delivery.remotelySettled() || !unsettled.remove(send)) {
+            return;
+        }
+        DeliveryState state = delivery.getRemoteState();
+        if (state instanceof Accepted) {
+            send.future.complete(null);
+        } else {
+            send.future.completeExceptionally(new IOException(outcome(state)));
+        }
+        pump();
+    }
+
+    private void linkClosed(String reason) {
+        closedReason = reason;
+        // Oldest first: the unsettled went out before any of the queued.
+        List<Send> lost = new ArrayList<>(unsettled);
+        unsettled.clear();
+        for (Send send : lost) {
+            send.future.completeExceptionally(linkClosedError());
+        }
+        for (Send send = queued.poll(); send != null; send = queued.poll()) {
+            buffer.release(send.payloadBytes);
+            send.future.completeExceptionally(linkClosedError());
+        }
+        closed.complete(null);
+    }
+
+    private IOException linkClosedError() {
+        return new IOException("link closed: " + closedReason);
+    }
+
+    private static String outcome(DeliveryState state) {
+        if (state instanceof Rejected) {
+            return "rejected: " + ConnectionPool.condition(((Rejected) state).getError());
+        }
+        if (state instanceof Released) {
+            return "released";
+        }
+        if (state instanceof Modified) {
+            return "modified";
+        }
+        return state == null ? "settled with no outcome" : "settled as " + state.getType();
+    }
+
+    private static IllegalArgumentException tooBig(int encodedBytes, String limit) {
+        return new IllegalArgumentException(
+                "message of " + encodedBytes + " bytes, encoded, is over " + limit + " bytes");
+    }
+
+    private static CompletableFuture<Void> failed(Throwable t) {
+        CompletableFuture<Void> f = new CompletableFuture<>();
+        f.completeExceptionally(t);
+        return f;
+    }
+
+    /** One message, from {@link #sendAsync} until the broker settles it or the link goes. */
+    private static final class Send {
+        final Message message;
+        final int encodedBytes;
+        /** The room it holds in the buffer until it goes out. */
+        final int payloadBytes;
+        final CompletableFuture<Void> future = new CompletableFuture<>();
+
+        Send(Message message, int encodedBytes, int payloadBytes) {
+            this.message = message;
+            this.encodedBytes = encodedBytes;
+            this.payloadBytes = payloadBytes;
+        }
+    }
+}
