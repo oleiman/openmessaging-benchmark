@@ -42,10 +42,12 @@ import org.apache.qpid.proton.message.Message;
  * An OMB producer on one sender link, with at most {@code window} sends unsettled on it.
  *
  * <p>A send waits in the link's queue until the link has fewer than {@code window} unsettled sends
- * and the broker's credit for one more. While it waits, its payload holds room in the worker's
- * {@link ProducerBuffer}, which all its producers share, and the room comes back as the message
- * goes out. Once the buffer is full, {@link #sendAsync} blocks until room frees. So publish latency
- * includes the time a message waits here, and publish delay rises once the buffer is full.
+ * and the broker's credit for one more. While it waits, it holds room in the worker's {@link
+ * ProducerBuffer}, which all its producers share: its encoded size plus {@link
+ * #QUEUED_OVERHEAD_BYTES}, so the buffer bounds the heap however small the payloads. The room comes
+ * back as the message goes out. Once the buffer is full, {@link #sendAsync} blocks until room
+ * frees. So publish latency includes the time a message waits here, and publish delay rises once
+ * the buffer is full.
  *
  * <p>A send's future completes when the broker settles it as accepted, and fails when the broker
  * settles it any other way. Once the link is gone (see {@link AttachedLink#closed()}), every
@@ -53,9 +55,16 @@ import org.apache.qpid.proton.message.Message;
  *
  * <p>Threads: {@link #sendAsync} may block, so call it from OMB's threads, never from an event
  * loop. All the link's state lives on the link's context: the methods hand their work there and
- * return, and the futures complete there.
+ * return, and the futures complete there, unless they fail at once.
  */
 public final class AmqpProducer implements BenchmarkProducer {
+    /**
+     * What a queued message takes in the buffer on top of its encoded size: a fixed allowance for
+     * the objects that hold it (the message and its sections, the send and its future), so that
+     * even an empty payload takes room.
+     */
+    static final int QUEUED_OVERHEAD_BYTES = 512;
+
     private final AttachedLink<ProtonSender> link;
     private final ProtonSender sender;
     private final Context context;
@@ -64,14 +73,17 @@ public final class AmqpProducer implements BenchmarkProducer {
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
     /** The link's credit, as the context last saw it. */
     private volatile int credit;
+    /**
+     * The broker's max-message-size for the link, if it set one. {@link #start()} sets it on the
+     * context, and {@link #sendAsync} reads it on the caller's thread.
+     */
+    private volatile long linkMaxMessageBytes = Long.MAX_VALUE;
 
     // Touched only on the context.
     /** Sends waiting for the window or credit, oldest first, each holding room in the buffer. */
     private final Deque<Send> queued = new ArrayDeque<>();
     /** Sends gone out that the broker hasn't settled, oldest first. */
     private final Set<Send> unsettled = new LinkedHashSet<>();
-    /** The broker's max-message-size for the link, if it set one. */
-    private long linkMaxMessageBytes = Long.MAX_VALUE;
     /** Set once {@link #close()} has started the detach: nothing more goes out. */
     private boolean closing;
     /** Why the link is gone, once it is. */
@@ -95,9 +107,10 @@ public final class AmqpProducer implements BenchmarkProducer {
      * Sends {@code payload} as one Data section, with its creation time now. Blocks while the
      * buffer has no room for it. The key is ignored.
      *
-     * <p>A message that encodes to more than the broker takes fails without being sent: at once if
-     * it's over {@link BrokerLimits#MAX_MESSAGE_BYTES}, and before it queues if it's over the
-     * link's max-message-size, which only the link's context reads.
+     * <p>A message that encodes to more than the broker takes fails at once, without being sent and
+     * without waiting for room: over {@link BrokerLimits#MAX_MESSAGE_BYTES}, or over the link's
+     * max-message-size. The producer reads that limit on the link's context just after it's made,
+     * so a send made before then is checked there instead, before it queues.
      */
     @Override
     public CompletableFuture<Void> sendAsync(Optional<String> key, byte[] payload) {
@@ -111,13 +124,19 @@ public final class AmqpProducer implements BenchmarkProducer {
                             encodedBytes,
                             "the broker's limit of " + BrokerLimits.MAX_MESSAGE_BYTES));
         }
+        long linkLimit = linkMaxMessageBytes;
+        if (encodedBytes > linkLimit) {
+            return failed(tooBig(encodedBytes, "the link's max-message-size of " + linkLimit));
+        }
+        // At most 65,024 + 512, given the broker's limit.
+        int charge = encodedBytes + QUEUED_OVERHEAD_BYTES;
         try {
-            buffer.acquire(payload.length);
+            buffer.acquire(charge);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return failed(new InterruptedIOException("interrupted waiting for room in the buffer"));
         }
-        Send send = new Send(message, encodedBytes, payload.length);
+        Send send = new Send(message, encodedBytes, charge);
         context.runOnContext(v -> enqueue(send));
         return send.future;
     }
@@ -156,7 +175,8 @@ public final class AmqpProducer implements BenchmarkProducer {
 
     private void start() {
         UnsignedLong max = sender.getRemoteMaxMessageSize();
-        // 0 is no limit, and so is a size past Long.MAX_VALUE, which reads as negative.
+        // 0 is no limit, and so is a size past Long.MAX_VALUE, which reads as negative. From here
+        // on sendAsync checks it; enqueue checks the sends that came before.
         if (max != null && max.longValue() > 0) {
             linkMaxMessageBytes = max.longValue();
         }
@@ -170,10 +190,11 @@ public final class AmqpProducer implements BenchmarkProducer {
 
     private void enqueue(Send send) {
         if (closedReason != null) {
-            buffer.release(send.payloadBytes);
+            buffer.release(send.charge);
             send.future.completeExceptionally(linkClosedError());
         } else if (send.encodedBytes > linkMaxMessageBytes) {
-            buffer.release(send.payloadBytes);
+            // Sent before start() read the link's limit.
+            buffer.release(send.charge);
             send.future.completeExceptionally(
                     tooBig(
                             send.encodedBytes,
@@ -192,7 +213,7 @@ public final class AmqpProducer implements BenchmarkProducer {
                 && unsettled.size() < window
                 && !sender.sendQueueFull()) {
             Send send = queued.poll();
-            buffer.release(send.payloadBytes);
+            buffer.release(send.charge);
             unsettled.add(send);
             sender.send(send.message, delivery -> updated(send, delivery));
         }
@@ -222,7 +243,7 @@ public final class AmqpProducer implements BenchmarkProducer {
             send.future.completeExceptionally(linkClosedError());
         }
         for (Send send = queued.poll(); send != null; send = queued.poll()) {
-            buffer.release(send.payloadBytes);
+            buffer.release(send.charge);
             send.future.completeExceptionally(linkClosedError());
         }
         closed.complete(null);
@@ -261,13 +282,13 @@ public final class AmqpProducer implements BenchmarkProducer {
         final Message message;
         final int encodedBytes;
         /** The room it holds in the buffer until it goes out. */
-        final int payloadBytes;
+        final int charge;
         final CompletableFuture<Void> future = new CompletableFuture<>();
 
-        Send(Message message, int encodedBytes, int payloadBytes) {
+        Send(Message message, int encodedBytes, int charge) {
             this.message = message;
             this.encodedBytes = encodedBytes;
-            this.payloadBytes = payloadBytes;
+            this.charge = charge;
         }
     }
 }

@@ -29,7 +29,12 @@ public class AmqpConfig {
     public String topicNamePrefix = "queue";
     public int linksPerConnection = BrokerLimits.MAX_LINKS_PER_CONNECTION;
     public int producerWindow = 16;
-    /** 0 means a heap-derived default, see {@link #effectiveProducerBufferBytes()}. */
+    /**
+     * The room, in bytes, for messages waiting to go out. A message takes its encoded size plus 512
+     * bytes for the objects that hold it ({@code AmqpProducer.QUEUED_OVERHEAD_BYTES}), so even an
+     * empty payload takes room. 0 means a heap-derived default, see {@link
+     * #effectiveProducerBufferBytes()}.
+     */
     public long producerBufferBytes = 0;
 
     public int consumerCredit = 32;

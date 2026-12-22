@@ -14,9 +14,10 @@
 package io.openmessaging.benchmark.driver.amqp;
 
 /**
- * The message bytes that a worker's producers hold past their windows, shared by all of them. A
- * send takes room for its payload before it queues, and blocks while the room isn't there; the
- * room comes back as the message goes out, or fails. An empty buffer admits any message, so one
+ * The room, in bytes, that a worker's producers hold in messages past their windows, shared by all
+ * of them. A send takes room for its message before it queues, and blocks while the room isn't
+ * there; the room comes back as the message goes out, or fails. A message takes its encoded size
+ * plus {@link AmqpProducer#QUEUED_OVERHEAD_BYTES}. An empty buffer admits any message, so one
  * bigger than the whole buffer still goes, alone.
  */
 final class ProducerBuffer {

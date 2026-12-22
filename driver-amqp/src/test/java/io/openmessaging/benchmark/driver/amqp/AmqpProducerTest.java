@@ -32,10 +32,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.apache.qpid.proton.amqp.Binary;
 import org.apache.qpid.proton.amqp.Symbol;
 import org.apache.qpid.proton.amqp.UnsignedLong;
@@ -127,6 +130,26 @@ public class AmqpProducerTest {
         return "127.0.0.1:" + get(port);
     }
 
+    /**
+     * A broker that sets a max-message-size of 100 bytes on the links it accepts, and adds what
+     * they receive to {@code received}. Returns its endpoint.
+     */
+    private String limitedServer(List<Message> received) throws Exception {
+        return server(
+                conn -> {
+                    conn.openHandler(ar -> conn.open());
+                    conn.sessionOpenHandler(session -> session.open());
+                    conn.receiverOpenHandler(
+                            r -> {
+                                r.setTarget(r.getRemoteTarget());
+                                r.setMaxMessageSize(UnsignedLong.valueOf(100));
+                                // Credit by prefetch; accepts each message once handled.
+                                r.handler((delivery, message) -> received.add(message));
+                                r.open();
+                            });
+                });
+    }
+
     private static List<CompletableFuture<Void>> send(AmqpProducer p, int n, byte[] payload) {
         List<CompletableFuture<Void>> sends = new ArrayList<>();
         for (int i = 0; i < n; i++) {
@@ -136,14 +159,35 @@ public class AmqpProducerTest {
     }
 
     /**
-     * Waits until the fake has received {@code received} messages and the buffer holds {@code held}
-     * bytes, then checks that neither moves on: no more messages go out without a settlement.
+     * Waits until the fake has received {@code received} messages and the buffer holds the room of
+     * {@code queued} more. A test's messages are all the same size, so the first one the fake
+     * received gives the room each takes.
      */
-    private void awaitSteady(int received, ProducerBuffer buffer, long held) throws Exception {
-        await(() -> fake.received().size() == received && buffer.used() == held);
+    private void awaitQueued(int received, ProducerBuffer buffer, int queued) throws Exception {
+        await(() -> fake.received().size() == received);
+        long held = (long) queued * charge(fake.received().get(0));
+        await(() -> buffer.used() == held);
+    }
+
+    /**
+     * {@link #awaitQueued}, then checks that neither moves on: no more messages go out without a
+     * settlement.
+     */
+    private void awaitSteady(int received, ProducerBuffer buffer, int queued) throws Exception {
+        awaitQueued(received, buffer, queued);
         Thread.sleep(200);
         assertEquals(received, fake.received().size());
-        assertEquals(held, buffer.used());
+        assertEquals((long) queued * charge(fake.received().get(0)), buffer.used());
+    }
+
+    /** A message's encoded size, measured on the copy the broker received. */
+    private static int encodedSize(Message m) {
+        return m.encode(new DroppingWritableBuffer());
+    }
+
+    /** The room a message takes in the buffer, from the copy the broker received. */
+    private static int charge(Message m) {
+        return encodedSize(m) + AmqpProducer.QUEUED_OVERHEAD_BYTES;
     }
 
     private static byte[] bytes(String text) {
@@ -180,6 +224,44 @@ public class AmqpProducerTest {
         }
     }
 
+    /** Waits until everything handed to the link's context before this has run there. */
+    private static void awaitContext(AttachedLink<?> link) throws Exception {
+        CompletableFuture<Void> ran = new CompletableFuture<>();
+        link.context().runOnContext(v -> ran.complete(null));
+        get(ran);
+    }
+
+    /**
+     * Makes {@code send} on a thread of its own and returns its future, failing the test if the
+     * call hasn't returned within 1 s: if it waits for room, say.
+     */
+    private static CompletableFuture<Void> returnsAtOnce(Supplier<CompletableFuture<Void>> send)
+            throws Exception {
+        CompletableFuture<CompletableFuture<Void>> call = new CompletableFuture<>();
+        Thread t = new Thread(() -> call.complete(send.get()));
+        t.setDaemon(true);
+        t.start();
+        try {
+            return call.get(1, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            throw new AssertionError("the send was still blocked after 1 s", e);
+        }
+    }
+
+    /** Whether {@code t} is waiting for room in {@link ProducerBuffer#acquire}. */
+    private static boolean waitingForRoom(Thread t) {
+        if (t.getState() != Thread.State.WAITING) {
+            return false;
+        }
+        for (StackTraceElement frame : t.getStackTrace()) {
+            if (frame.getClassName().equals(ProducerBuffer.class.getName())
+                    && frame.getMethodName().equals("acquire")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Test
     public void acceptedCompletesTheFuture() throws Exception {
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
@@ -213,12 +295,12 @@ public class AmqpProducerTest {
         AmqpProducer p = producer(4, buffer);
         List<CompletableFuture<Void>> sends = send(p, 20, new byte[100]);
         // 4 go out, though the credit would take 100, and 16 wait in the buffer.
-        awaitSteady(4, buffer, 16 * 100);
+        awaitSteady(4, buffer, 16);
 
         fake.releaseSettlements(2);
         get(sends.get(0));
         get(sends.get(1));
-        awaitSteady(6, buffer, 14 * 100);
+        awaitSteady(6, buffer, 14);
     }
 
     @Test
@@ -229,7 +311,7 @@ public class AmqpProducerTest {
         AmqpProducer p = producer(16, buffer);
         await(() -> p.credit() == 5);
         send(p, 10, new byte[100]);
-        awaitSteady(5, buffer, 5 * 100);
+        awaitSteady(5, buffer, 5);
         await(() -> p.credit() == 0);
     }
 
@@ -273,7 +355,7 @@ public class AmqpProducerTest {
         AmqpProducer p = producer(4, buffer);
         List<CompletableFuture<Void>> sends = send(p, 10, new byte[100]);
         // 4 are out, unsettled, and 6 wait in the buffer.
-        await(() -> fake.received().size() == 4 && buffer.used() == 6 * 100);
+        awaitQueued(4, buffer, 6);
 
         fake.dropConnectionOf(linkName());
         String expected = "link closed: connection to " + fake.endpoint() + " lost";
@@ -305,7 +387,7 @@ public class AmqpProducerTest {
         AmqpProducer p = producer(16, new ProducerBuffer(ROOMY));
         // What the encoding adds to a payload this long, measured on a message the fake received.
         get(p.sendAsync(Optional.empty(), new byte[1000]));
-        int overhead = fake.received().get(0).encode(new DroppingWritableBuffer()) - 1000;
+        int overhead = encodedSize(fake.received().get(0)) - 1000;
         int largest = BrokerLimits.MAX_MESSAGE_BYTES - overhead;
 
         get(p.sendAsync(Optional.empty(), new byte[largest]));
@@ -318,23 +400,88 @@ public class AmqpProducerTest {
     @Test
     public void overTheLinksMaxMessageSizeFailsWithoutSending() throws Exception {
         List<Message> received = new CopyOnWriteArrayList<>();
-        String endpoint =
-                server(
-                        conn -> {
-                            conn.openHandler(ar -> conn.open());
-                            conn.sessionOpenHandler(session -> session.open());
-                            conn.receiverOpenHandler(
-                                    r -> {
-                                        r.setTarget(r.getRemoteTarget());
-                                        r.setMaxMessageSize(UnsignedLong.valueOf(100));
-                                        // Credit by prefetch; accepts each message once handled.
-                                        r.handler((delivery, message) -> received.add(message));
-                                        r.open();
-                                    });
-                        });
+        AttachedLink<ProtonSender> link = attach(limitedServer(received));
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
-        AmqpProducer p = new AmqpProducer(attach(endpoint), 16, buffer);
-        String message = failure(p.sendAsync(Optional.empty(), new byte[200])).getMessage();
+        AmqpProducer p = new AmqpProducer(link, 16, buffer);
+        // The producer reads the link's limit on the link's context, once it's made.
+        awaitContext(link);
+        CompletableFuture<Void> oversize = p.sendAsync(Optional.empty(), new byte[200]);
+        assertTrue("not failed at once", oversize.isCompletedExceptionally());
+        String message = failure(oversize).getMessage();
+        assertTrue(message, message.contains("max-message-size of 100 bytes"));
+        assertEquals(0, buffer.used());
+
+        get(p.sendAsync(Optional.empty(), bytes("fits")));
+        assertEquals(1, received.size());
+        assertArrayEquals(bytes("fits"), body(received.get(0)));
+    }
+
+    /**
+     * Tests that a message over the broker's limit or the link's max-message-size fails at once
+     * when the buffer is full.
+     */
+    @Test
+    public void oversizeMessagesFailAtOnceWhenTheBufferIsFull() throws Exception {
+        ProducerBuffer buffer = new ProducerBuffer(1);
+        // The test takes the buffer's only byte, so a send that asked for room would wait.
+        buffer.acquire(1);
+
+        // The fake sets no max-message-size, so only the broker's limit applies on its link.
+        AmqpProducer onFake = producer(16, buffer);
+        CompletableFuture<Void> overBroker =
+                returnsAtOnce(() -> onFake.sendAsync(Optional.empty(), new byte[65025]));
+        assertTrue("not failed at once", overBroker.isCompletedExceptionally());
+        String brokerMessage = failure(overBroker).getMessage();
+        assertTrue(brokerMessage, brokerMessage.contains("65024"));
+
+        List<Message> received = new CopyOnWriteArrayList<>();
+        AttachedLink<ProtonSender> link = attach(limitedServer(received));
+        AmqpProducer onLimited = new AmqpProducer(link, 16, buffer);
+        awaitContext(link);
+        CompletableFuture<Void> overLink =
+                returnsAtOnce(() -> onLimited.sendAsync(Optional.empty(), new byte[200]));
+        assertTrue("not failed at once", overLink.isCompletedExceptionally());
+        String linkMessage = failure(overLink).getMessage();
+        assertTrue(linkMessage, linkMessage.contains("max-message-size of 100 bytes"));
+
+        assertEquals(1, buffer.used());
+        assertEquals(0, fake.received().size());
+        assertEquals(0, received.size());
+    }
+
+    /**
+     * Tests that a message over the link's max-message-size fails on the link's context, and the
+     * link stays attached, when it is sent before the producer has read that limit.
+     */
+    @Test
+    public void aSendBeforeTheLinksLimitIsReadFailsOnTheContext() throws Exception {
+        List<Message> received = new CopyOnWriteArrayList<>();
+        AttachedLink<ProtonSender> link = attach(limitedServer(received));
+        ProducerBuffer buffer = new ProducerBuffer(ROOMY);
+        // Hold the link's context, so the producer reads the limit only after the send.
+        CountDownLatch gate = new CountDownLatch(1);
+        CompletableFuture<Void> holding = new CompletableFuture<>();
+        link.context()
+                .runOnContext(
+                        v -> {
+                            holding.complete(null);
+                            try {
+                                gate.await(10, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        });
+        get(holding);
+        AmqpProducer p;
+        CompletableFuture<Void> early;
+        try {
+            p = new AmqpProducer(link, 16, buffer);
+            early = p.sendAsync(Optional.empty(), new byte[200]);
+            assertFalse("failed before the producer read the link's limit", early.isDone());
+        } finally {
+            gate.countDown();
+        }
+        String message = failure(early).getMessage();
         assertTrue(message, message.contains("max-message-size of 100 bytes"));
         assertEquals(0, buffer.used());
 
@@ -392,14 +539,18 @@ public class AmqpProducerTest {
         AmqpProducer p = producer(1, buffer);
         byte[] payload = new byte[600];
         CompletableFuture<Void> first = p.sendAsync(Optional.empty(), payload);
+        // A message takes more room than the buffer has, so this send may wait for the first to
+        // go out.
         p.sendAsync(Optional.empty(), payload);
         // The first is out, unsettled, and the second waits in the buffer.
-        await(() -> fake.received().size() == 1 && buffer.used() == 600);
+        awaitQueued(1, buffer, 1);
 
         CompletableFuture<CompletableFuture<Void>> third = new CompletableFuture<>();
         Thread t = new Thread(() -> third.complete(p.sendAsync(Optional.empty(), payload)));
         t.setDaemon(true);
         t.start();
+        // An unfinished call shows the block only once it is waiting for room.
+        await(() -> waitingForRoom(t));
         Thread.sleep(200);
         assertFalse("the third send returned with the buffer full", third.isDone());
 
@@ -407,7 +558,29 @@ public class AmqpProducerTest {
         get(first);
         get(third);
         // The second went out in the first's place, and the third waits in the buffer.
-        await(() -> fake.received().size() == 2 && buffer.used() == 600);
+        awaitQueued(2, buffer, 1);
+    }
+
+    /**
+     * Tests that a message waiting in the link's queue holds its encoded size plus 512 bytes of the
+     * buffer, even when its payload is empty.
+     */
+    @Test
+    public void aQueuedMessageHoldsItsEncodedSizePlus512Bytes() throws Exception {
+        fake.holdSettlements();
+        ProducerBuffer buffer = new ProducerBuffer(ROOMY);
+        AmqpProducer p = producer(1, buffer);
+        List<CompletableFuture<Void>> sends = send(p, 2, new byte[0]);
+        // The first is out, unsettled, and the second waits in the buffer.
+        await(() -> fake.received().size() == 1);
+        long held = buffer.used();
+
+        // Let the second out, to measure it on the copy the fake receives.
+        fake.releaseSettlements(1);
+        get(sends.get(0));
+        await(() -> fake.received().size() == 2);
+        assertEquals(encodedSize(fake.received().get(1)) + 512, held);
+        assertEquals(0, buffer.used());
     }
 
     @Test
@@ -416,7 +589,7 @@ public class AmqpProducerTest {
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
         AmqpProducer p = producer(1, buffer);
         List<CompletableFuture<Void>> sends = send(p, 3, new byte[100]);
-        await(() -> fake.received().size() == 1 && buffer.used() == 2 * 100);
+        awaitQueued(1, buffer, 2);
 
         p.close();
         get(p.closed());
@@ -436,7 +609,7 @@ public class AmqpProducerTest {
         AttachedLink<ProtonSender> link = attach(fake.endpoint());
         AmqpProducer p = new AmqpProducer(link, 1, buffer);
         List<CompletableFuture<Void>> sends = send(p, 3, new byte[100]);
-        await(() -> fake.received().size() == 1 && buffer.used() == 2 * 100);
+        awaitQueued(1, buffer, 2);
 
         long start = System.nanoTime();
         p.close();
@@ -445,14 +618,12 @@ public class AmqpProducerTest {
         assertTrue("close took " + elapsedMs + " ms", elapsedMs < 1000);
 
         // Once the close has run on the link's context, a settlement sends nothing more.
-        CompletableFuture<Void> closeRan = new CompletableFuture<>();
-        link.context().runOnContext(v -> closeRan.complete(null));
-        get(closeRan);
+        awaitContext(link);
         fake.releaseSettlements(1);
         get(sends.get(0));
         Thread.sleep(200);
         assertEquals(1, fake.received().size());
-        assertEquals(2 * 100, buffer.used());
+        assertEquals(2L * charge(fake.received().get(0)), buffer.used());
         assertFalse(p.closed().isDone());
     }
 
