@@ -52,10 +52,11 @@ public final class AmqpConsumer implements BenchmarkConsumer {
 
     /**
      * The handler for a receiver's deliveries. For each, it tallies the message's id in {@code
-     * check}, and gives the Data body and the creation time to {@code callback.messageReceived}. A delivery with no creation time, or with a body
-     * that isn't a Data section, goes to {@code callback.error()} instead. Either way it then
-     * accepts and settles the delivery, before it returns: vertx-proton gives the credit back as
-     * the handler returns, so settling later would let unsettled deliveries outgrow the credit.
+     * check}, and gives the Data body and the creation time to {@code callback.messageReceived}. A
+     * delivery with no creation time, or with a body that isn't a Data section, goes to {@code
+     * callback.error()} instead. Either way it then accepts and settles the delivery, before it
+     * returns: vertx-proton gives the credit back as the handler returns, so settling later would
+     * let unsettled deliveries outgrow the credit.
      */
     static ProtonMessageHandler handler(ConsumerCallback callback, DeliveryCheck check) {
         return (delivery, message) -> {

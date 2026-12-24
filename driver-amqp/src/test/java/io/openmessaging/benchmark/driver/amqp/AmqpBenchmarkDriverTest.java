@@ -306,7 +306,8 @@ public class AmqpBenchmarkDriverTest {
             get(consuming.createConsumer("q", "sub", recorder));
         }
         List<BenchmarkProducer> producers =
-                Arrays.asList(get(producing.createProducer("q")), get(producing.createProducer("q")));
+                Arrays.asList(
+                        get(producing.createProducer("q")), get(producing.createProducer("q")));
         List<CompletableFuture<Void>> sends = new ArrayList<>();
         for (int i = 0; i < 100; i++) {
             sends.add(producers.get(i % 2).sendAsync(Optional.empty(), new byte[] {(byte) i}));
@@ -363,7 +364,8 @@ public class AmqpBenchmarkDriverTest {
 
     @Test
     public void secondSubscriptionOnAQueueFails() throws Exception {
-        AmqpBenchmarkDriver driver = driver("");
+        // A short drain, so that the driver's close doesn't wait 5 s for these consumers.
+        AmqpBenchmarkDriver driver = driver("drainIdleMs: 100\n");
         get(driver.createConsumer("orders", "s1", new Recorder()));
 
         String message =

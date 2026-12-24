@@ -18,12 +18,15 @@ import java.util.function.LongSupplier;
 
 /**
  * Holds the first consumer close on a worker until the worker's consumers have gone {@code idleMs}
- * without a delivery, or {@code timeoutMs} have passed. OMB stops a worker's producers just before
- * it closes its consumers, and the queues still hold what was in flight: the drain lets the
- * consumers take it, so that the {@link DeliveryCheck} counts it. Later closes go on at once. A
- * timeout of 0 turns the drain off.
+ * without a delivery, or {@code timeoutMs} have passed. OMB stops all its workers at about the
+ * same time, and each stops its producers before it closes its consumers. So the first consumer
+ * close on a worker comes as the producers, on this worker or others, stop sending, and the queues
+ * still hold what was in flight: the drain lets the consumers take it, so that the {@link
+ * DeliveryCheck} counts it. Later closes go on at once. A timeout of 0 turns the drain off.
  *
- * <p>The drain can't know that the queues are empty, only that nothing came for {@code idleMs}.
+ * <p>The drain can't know that the queues are empty, only that nothing came for {@code idleMs}: a
+ * broker that stalls for that long, or a pause of the client's own, such as a long GC, passes for
+ * quiet.
  */
 final class Drain {
     private final LongSupplier deliveries;

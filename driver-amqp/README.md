@@ -21,13 +21,13 @@ This driver runs OpenMessaging Benchmark workloads against AMQP 1.0 queues on th
 | `producerBufferBytes` | message bytes a worker holds past the window before `sendAsync` blocks | 0, which means an eighth of the JVM's max heap |
 | `consumerCredit` | credit kept on each receiver link | 32 |
 | `declareConcurrency` | `DeclareQueue` calls in flight | 16 |
-| `closeTimeoutMs` | how long the driver's `close` waits for the brokers to answer its detaches and connection closes, in all, before it drops the connections | 60000 |
+| `closeTimeoutMs` | how long the driver's `close` waits, in all, before it drops the connections: for the brokers to settle the sends that went out and to answer its detaches, in at most half of it, then to answer its connection closes | 60000 |
 | `drainIdleMs` | at a run's end, how long a worker's consumers must go without a delivery before they detach (see [the delivery check](#the-delivery-check)) | 5000 |
-| `drainTimeoutMs` | at a run's end, the most a worker waits for its consumers to go quiet, on top of `closeTimeoutMs`; 0 turns the drain off. With `closeTimeoutMs`, it must leave OMB's stop-all inside its 300 s timeout | 60000 |
+| `drainTimeoutMs` | at a run's end, the most a worker waits for its consumers to go quiet, on top of `closeTimeoutMs`: 0, which turns the drain off, or at least `drainIdleMs`. With `closeTimeoutMs`, it must leave OMB's stop-all inside its 300 s timeout | 60000 |
 
 - **The buffer** is shared by all of a worker's producers. A message waiting there takes its encoded size plus 512 bytes, for the objects that hold it. So publish latency includes the time a message waits in the client, as Kafka's does, and publish delay rises only once the buffer is full.
 - **Closed producers:** a send after a producer's `close` throws `IllegalStateException`, as Kafka's producer does. When a run stops, an OMB producer thread can be part way through its producers as they close. Such a thread logs the exception once, as `Got error`, and stops.
-- **Sends in flight at a run's end:** OMB closes the producers 100 ms after it stops sending. A closed producer sends nothing more, and its link detaches only once the broker has settled every send that went out, within `closeTimeoutMs`. The sends still waiting in the buffer then fail, with `IOException: link closed: detached`. OMB logs each one as `Write error on message`, with a stack trace. That comes after OMB has taken the results, so they don't count it.
+- **Sends in flight at a run's end:** OMB closes the producers 100 ms after it stops sending. A closed producer sends nothing more, and its link detaches only once the broker has settled every send that went out, within the first half of `closeTimeoutMs`; sends still unsettled then fail with `link closed: connection pool closed`, and are in doubt. The sends still waiting in the buffer fail with `IOException: link closed: detached`. OMB logs each one as `Write error on message`, with a stack trace. That comes after OMB has taken the results, so they don't count it.
 
 ## The delivery check
 
@@ -35,7 +35,7 @@ The driver checks that a run delivers each message the brokers accepted exactly 
 
 - Each message's AMQP `message-id` is a UUID: its producer's id, which is random, in the high 64 bits, and the message's sequence number on that producer in the low 64 bits. That's 16 more bytes per message.
 - Each worker tallies the messages its producers sent, and how the brokers settled them, and the deliveries its consumers received. A tally is a count and a 64-bit sum of a hash of each message's id, so the tallies of all a run's workers add up. A sum, unlike an exclusive or, can't cancel out a message received twice.
-- At a run's end, the first consumer close on a worker waits until the worker's consumers have gone `drainIdleMs` without a delivery, for at most `drainTimeoutMs`. So the consumers receive what the queues still held when the producers stopped. And a producer's link detaches only once the broker has settled every send that went out, so none is left in doubt.
+- At a run's end, the first consumer close on a worker waits until the worker's consumers have gone `drainIdleMs` without a delivery, for at most `drainTimeoutMs`. So the consumers receive what the queues still held when the producers stopped. And a producer's link detaches only once the broker has settled every send that went out, so none is left in doubt, unless the brokers take more than half of `closeTimeoutMs` to settle them.
 
 As its driver closes, each worker logs one line. These two are from a run of the local check, whose first worker has only producers and whose second has only consumers:
 
@@ -49,15 +49,15 @@ The tallies cover the driver's whole life, warmup included, so they count more m
 Add up the lines of all a run's workers, counts as they are and hashes modulo 2^64. Then:
 
 - `received` and `receivedHash` equal `accepted` and `acceptedHash`: each message the brokers accepted was received exactly once.
-- Equal counts but different hashes: some messages were lost, and as many others were received twice.
+- Equal counts but different hashes: some messages were lost, and as many others were received twice, or were in doubt and the brokers did take them.
 - `received` short of `accepted`: messages were lost, or were still in the queues, if a worker's drain was `cut-off` or `off`.
-- `received` over `accepted`: messages were received twice, or were in doubt and the brokers did take them.
-- `inDoubt`: sent, but the broker settled them with no outcome, or their link went before it settled them. The broker may have taken them.
+- `received` over `accepted`: messages were received twice, or were in doubt and the brokers did take them, or were refused and delivered anyway. After a `cut-off` drain, a message delivered to a consumer as it detached can come again to a competing consumer still attached, and count twice.
+- `inDoubt`: sent, but the broker settled them with no outcome, or their link went before it settled them. The broker may have taken them. `received` and `receivedHash` equal to `accepted` plus `inDoubt`, and `acceptedHash` plus `inDoubtHash`, mean it took every one of them, and each message was received once.
 - `refused`: settled as rejected, released or modified. The broker didn't take them.
-- `unidentified`: deliveries whose message-id isn't one of this driver's.
+- `unidentified`: deliveries whose message-id isn't a UUID, so isn't one of this driver's. A UUID from elsewhere counts as received.
 - `drain`: `quiet`; `cut-off`, when the timeout or an interrupt came first; `off`, with `drainTimeoutMs: 0`; or `none`, on a worker with no consumers. `drainMs` is how long it waited.
 
-The drain can't tell that a queue is empty, only that nothing came for `drainIdleMs`. So a broker that stalls for longer than that at a run's end shows as messages missing after a `quiet` drain.
+The drain can't tell that a queue is empty, only that nothing came for `drainIdleMs`. So a broker that stalls for longer than that at a run's end, or a pause of the client's own, such as a long GC, shows as messages missing after a `quiet` drain.
 
 The local check adds the lines up, and so does bench-runner-web, in a run's summary.
 
@@ -137,7 +137,7 @@ It exits 0 if the benchmark finished, met every check, and left nothing running.
 - every period reports 0 publish errors, and 0 consume errors. The fork's period lines carry no error count, so the check reads `publishFailed` and `consumeFailed` in `result.json`;
 - `publishLatency99pct` and `endToEndLatency99pct` are non-empty;
 - the messages consumed are within 1% of those sent;
-- each worker logged one delivery check line, and their sum shows each accepted message received exactly once, with none in doubt (see [the delivery check](#the-delivery-check)).
+- each worker logged one delivery check line, and their sum shows messages accepted, each received exactly once, with none in doubt and no delivery unidentified (see [the delivery check](#the-delivery-check)).
 
 The heap per link is a worker's heap growth ÷ the links it holds. Three things to know when reading it:
 

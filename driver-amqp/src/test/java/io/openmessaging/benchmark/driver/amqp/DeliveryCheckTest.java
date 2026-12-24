@@ -85,7 +85,59 @@ public class DeliveryCheckTest {
         assertNotEquals(sent.get("acceptedHash").asText(), got.get("receivedHash").asText());
     }
 
-    /** Tests that a duplicate adds to the received hash, rather than cancel its first delivery out. */
+    /**
+     * Tests that the hashes tell a message lost on one producer apart from a duplicate, from
+     * another producer, with the same sequence number, though the counts agree.
+     */
+    @Test
+    public void aLostMessageBehindAnotherProducersDuplicateLeavesTheHashesApart()
+            throws Exception {
+        DeliveryCheck producers = new DeliveryCheck();
+        DeliveryCheck consumers = new DeliveryCheck();
+        long a = producers.newProducerId();
+        long b = producers.newProducerId();
+        sentAndAccepted(producers, a, 0);
+        sentAndAccepted(producers, b, 0);
+        consumers.received(DeliveryCheck.messageId(a, 0));
+        consumers.received(DeliveryCheck.messageId(a, 0));
+
+        JsonNode sent = line(producers);
+        JsonNode got = line(consumers);
+        assertEquals(sent.get("accepted").asLong(), got.get("received").asLong());
+        assertNotEquals(sent.get("acceptedHash").asText(), got.get("receivedHash").asText());
+    }
+
+    /**
+     * Tests that the hashes tell apart lost and duplicated messages that swap two producers'
+     * sequence numbers, so that each producer and each sequence number is received as often as
+     * it was accepted: a hash that adds a producer's part to a sequence number's would miss them.
+     */
+    @Test
+    public void lostAndDuplicatedMessagesSwappedAcrossProducersLeaveTheHashesApart()
+            throws Exception {
+        DeliveryCheck producers = new DeliveryCheck();
+        DeliveryCheck consumers = new DeliveryCheck();
+        long a = producers.newProducerId();
+        long b = producers.newProducerId();
+        for (long seq = 0; seq < 2; seq++) {
+            sentAndAccepted(producers, a, seq);
+            sentAndAccepted(producers, b, seq);
+        }
+        // (a, 0) and (b, 1) are lost; (a, 1) and (b, 0) come twice.
+        for (int i = 0; i < 2; i++) {
+            consumers.received(DeliveryCheck.messageId(a, 1));
+            consumers.received(DeliveryCheck.messageId(b, 0));
+        }
+
+        JsonNode sent = line(producers);
+        JsonNode got = line(consumers);
+        assertEquals(sent.get("accepted").asLong(), got.get("received").asLong());
+        assertNotEquals(sent.get("acceptedHash").asText(), got.get("receivedHash").asText());
+    }
+
+    /**
+     * Tests that a duplicate adds to the received hash, rather than cancel its first delivery out.
+     */
     @Test
     public void aDuplicateAddsToTheReceivedHash() throws Exception {
         DeliveryCheck once = new DeliveryCheck();
@@ -96,7 +148,8 @@ public class DeliveryCheckTest {
         twice.received(id);
 
         assertNotEquals("0000000000000000", line(twice).get("receivedHash").asText());
-        assertNotEquals(line(once).get("receivedHash").asText(), line(twice).get("receivedHash").asText());
+        assertNotEquals(
+                line(once).get("receivedHash").asText(), line(twice).get("receivedHash").asText());
     }
 
     /**
@@ -118,7 +171,8 @@ public class DeliveryCheckTest {
         assertEquals(1, sent.get("accepted").asLong());
         assertEquals(1, sent.get("refused").asLong());
         assertEquals(1, sent.get("inDoubt").asLong());
-        assertEquals(line(consumers).get("receivedHash").asText(), sent.get("inDoubtHash").asText());
+        assertEquals(
+                line(consumers).get("receivedHash").asText(), sent.get("inDoubtHash").asText());
     }
 
     /** Tests that a delivery without a message id of the driver's own is unidentified. */

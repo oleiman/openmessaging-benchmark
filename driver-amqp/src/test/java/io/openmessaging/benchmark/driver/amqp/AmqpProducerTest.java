@@ -342,6 +342,11 @@ public class AmqpProducerTest {
         assertEquals("released", failure(released).getMessage());
         assertEquals("modified", failure(modified).getMessage());
         get(accepted);
+        // The broker took none of the three, and said so: they're refused, not in doubt.
+        JsonNode t = tallies();
+        assertEquals(1, t.get("accepted").asLong());
+        assertEquals(3, t.get("refused").asLong());
+        assertEquals(0, t.get("inDoubt").asLong());
     }
 
     @Test

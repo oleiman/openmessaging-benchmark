@@ -204,7 +204,8 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
             return refused;
         }
         return receiverPool
-                .attachReceiver(topic, cfg.consumerCredit, AmqpConsumer.handler(consumerCallback, check))
+                .attachReceiver(
+                        topic, cfg.consumerCredit, AmqpConsumer.handler(consumerCallback, check))
                 .thenApply(
                         link -> {
                             AmqpConsumer consumer = new AmqpConsumer(link, drain);

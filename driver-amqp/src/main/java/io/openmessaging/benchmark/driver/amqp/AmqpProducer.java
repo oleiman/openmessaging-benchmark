@@ -116,7 +116,10 @@ public final class AmqpProducer implements BenchmarkProducer {
     private String closedReason;
 
     AmqpProducer(
-            AttachedLink<ProtonSender> link, int window, ProducerBuffer buffer, DeliveryCheck check) {
+            AttachedLink<ProtonSender> link,
+            int window,
+            ProducerBuffer buffer,
+            DeliveryCheck check) {
         if (window < 1) {
             throw new IllegalArgumentException("window must be at least 1, got " + window);
         }

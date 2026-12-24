@@ -118,6 +118,13 @@ public class AmqpConfigTest {
                 }) {
             assertRejected(ENDPOINTS + s + "\n", s.substring(0, s.indexOf(':')));
         }
+        // A drain that gives up before its consumers could go quiet would cut off every run.
+        assertRejected(
+                ENDPOINTS + "drainIdleMs: 5000\ndrainTimeoutMs: 4999\n",
+                "drainTimeoutMs",
+                "drainIdleMs");
+        read(ENDPOINTS + "drainIdleMs: 5000\ndrainTimeoutMs: 0\n");
+        read(ENDPOINTS + "drainIdleMs: 5000\ndrainTimeoutMs: 5000\n");
     }
 
     @Test

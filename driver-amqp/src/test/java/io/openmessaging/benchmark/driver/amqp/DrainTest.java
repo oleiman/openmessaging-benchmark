@@ -59,7 +59,10 @@ public class DrainTest {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
     }
 
-    /** Tests that a close waits while deliveries arrive, and goes on once they stop for the idle time. */
+    /**
+     * Tests that a close waits while deliveries arrive, and goes on once they stop for the idle
+     * time.
+     */
     @Test
     public void holdsTheCloseUntilDeliveriesStopForTheIdleTime() {
         deliverFor(300);
@@ -77,11 +80,13 @@ public class DrainTest {
     @Test
     public void givesUpAtTheTimeoutWhileDeliveriesGoOn() {
         deliverFor(60_000);
-        Drain drain = new Drain(deliveries::get, 200, 600);
+        // An idle time well past the deliveries' 10 ms, so a stall of the delivering thread on a
+        // busy host doesn't pass for quiet.
+        Drain drain = new Drain(deliveries::get, 1000, 1500);
         long start = System.nanoTime();
         drain.await();
         long ms = msSince(start);
-        assertTrue("returned after " + ms + " ms", ms >= 600 && ms < 5000);
+        assertTrue("returned after " + ms + " ms", ms >= 1500 && ms < 6000);
         assertEquals("cut-off", drain.outcome());
     }
 

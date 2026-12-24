@@ -47,8 +47,8 @@ public class AmqpConfig {
     public long drainIdleMs = 5_000;
     /**
      * The most the first consumer close on a worker waits for its consumers to go quiet, on top of
-     * {@link #closeTimeoutMs}; 0 turns the drain off. The two must leave OMB's stop-all inside
-     * its 300 s request timeout.
+     * {@link #closeTimeoutMs}: 0, which turns the drain off, or at least {@link #drainIdleMs}. The
+     * two must leave OMB's stop-all inside its 300 s request timeout.
      */
     public long drainTimeoutMs = 60_000;
 
@@ -81,6 +81,13 @@ public class AmqpConfig {
         }
         if (drainTimeoutMs < 0) {
             throw new IllegalArgumentException("drainTimeoutMs must not be negative");
+        }
+        if (drainTimeoutMs > 0 && drainTimeoutMs < drainIdleMs) {
+            throw new IllegalArgumentException(
+                    "drainTimeoutMs must be 0, to turn the drain off, or at least drainIdleMs ("
+                            + drainIdleMs
+                            + " ms): a shorter one cuts off every drain before the consumers can"
+                            + " go quiet");
         }
         if (producerBufferBytes < 0) {
             throw new IllegalArgumentException("producerBufferBytes must not be negative");
