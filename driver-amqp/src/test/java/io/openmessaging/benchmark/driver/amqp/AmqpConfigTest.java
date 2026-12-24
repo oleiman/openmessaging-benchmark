@@ -58,7 +58,9 @@ public class AmqpConfigTest {
                                 + "producerBufferBytes: 1000\n"
                                 + "consumerCredit: 5\n"
                                 + "declareConcurrency: 3\n"
-                                + "closeTimeoutMs: 7000\n");
+                                + "closeTimeoutMs: 7000\n"
+                                + "drainIdleMs: 250\n"
+                                + "drainTimeoutMs: 9000\n");
         assertEquals(Arrays.asList("10.0.0.1:5672", "10.0.0.2:5672"), c.amqpEndpoints);
         assertEquals(
                 Arrays.asList("http://10.0.0.1:9644", "http://10.0.0.2:9644"), c.adminEndpoints);
@@ -69,6 +71,8 @@ public class AmqpConfigTest {
         assertEquals(5, c.consumerCredit);
         assertEquals(3, c.declareConcurrency);
         assertEquals(7000, c.closeTimeoutMs);
+        assertEquals(250, c.drainIdleMs);
+        assertEquals(9000, c.drainTimeoutMs);
     }
 
     @Test
@@ -80,6 +84,8 @@ public class AmqpConfigTest {
         assertEquals(32, c.consumerCredit);
         assertEquals(16, c.declareConcurrency);
         assertEquals(60000, c.closeTimeoutMs);
+        assertEquals(5000, c.drainIdleMs);
+        assertEquals(60000, c.drainTimeoutMs);
     }
 
     @Test
@@ -106,6 +112,8 @@ public class AmqpConfigTest {
                     "linksPerConnection: 0",
                     "declareConcurrency: 0",
                     "closeTimeoutMs: 0",
+                    "drainIdleMs: 0",
+                    "drainTimeoutMs: -1",
                     "producerBufferBytes: -1"
                 }) {
             assertRejected(ENDPOINTS + s + "\n", s.substring(0, s.indexOf(':')));

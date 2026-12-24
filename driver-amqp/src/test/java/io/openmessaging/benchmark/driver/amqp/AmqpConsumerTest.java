@@ -18,13 +18,17 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.openmessaging.benchmark.driver.ConsumerCallback;
 import io.vertx.core.Vertx;
 import io.vertx.proton.ProtonReceiver;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -71,6 +75,10 @@ public class AmqpConsumerTest {
         }
     }
 
+    private final DeliveryCheck check = new DeliveryCheck();
+    /** Off unless a test turns it on, before it makes its consumer. */
+    private Drain drain = new Drain(check::deliveries, 5000, 0);
+
     @Before
     public void setUp() throws Exception {
         vertx = Vertx.vertx();
@@ -92,9 +100,9 @@ public class AmqpConsumerTest {
                         vertx, Collections.singletonList(fake.endpoint()), CONTAINER, 64);
         toClose.add(0, pool);
         AttachedLink<ProtonReceiver> link =
-                pool.attachReceiver("q", credit, AmqpConsumer.handler(recorder))
+                pool.attachReceiver("q", credit, AmqpConsumer.handler(recorder, check))
                         .get(10, TimeUnit.SECONDS);
-        return new AmqpConsumer(link);
+        return new AmqpConsumer(link, drain);
     }
 
     private static Message message(byte[] payload, long creationTime) {
@@ -199,8 +207,66 @@ public class AmqpConsumerTest {
         assertFalse(fake.sawDrain());
     }
 
+    /** Tests that the check tallies each delivery by its message-id. */
     @Test
-    public void closeReturnsAtOnce() throws Exception {
+    public void theCheckTalliesEachDeliveryByItsMessageId() throws Exception {
+        consumer(10, new Recorder());
+        DeliveryCheck producers = new DeliveryCheck();
+        long producer = producers.newProducerId();
+        List<Message> messages = new ArrayList<>();
+        for (long seq = 0; seq < 2; seq++) {
+            producers.sent(producer, seq);
+            producers.accepted(producer, seq);
+            Message m = message(new byte[] {1}, 1234);
+            m.setMessageId(DeliveryCheck.messageId(producer, seq));
+            messages.add(m);
+        }
+        messages.add(message(new byte[] {1}, 1234));
+        fake.feed("q", messages);
+        awaitSettled(3);
+
+        ObjectMapper json = new ObjectMapper();
+        JsonNode got = json.readTree(check.line("none", 0));
+        assertEquals(2, got.get("received").asLong());
+        assertEquals(1, got.get("unidentified").asLong());
+        assertEquals(
+                json.readTree(producers.line("none", 0)).get("acceptedHash").asText(),
+                got.get("receivedHash").asText());
+    }
+
+    /**
+     * Tests that a consumer's close holds its detach until the worker's drain ends, and that the
+     * consumer goes on receiving meanwhile.
+     */
+    @Test
+    public void closeHoldsTheDetachUntilTheDrainEnds() throws Exception {
+        drain = new Drain(check::deliveries, 300, 10_000);
+        Recorder recorder = new Recorder();
+        AmqpConsumer consumer = consumer(10, recorder);
+        CompletableFuture<Long> closeMs = new CompletableFuture<>();
+        Thread closer =
+                new Thread(
+                        () -> {
+                            long start = System.nanoTime();
+                            consumer.close();
+                            closeMs.complete(
+                                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                        });
+        closer.start();
+        Thread.sleep(100);
+        assertFalse("detached before the drain ended", consumer.closed().isDone());
+        fake.feed("q", Arrays.asList(message(new byte[] {1}, 1234), message(new byte[] {2}, 1234)));
+
+        long ms = closeMs.get(10, TimeUnit.SECONDS);
+        assertTrue("close returned after " + ms + " ms", ms >= 300);
+        assertEquals(2, recorder.payloads.size());
+        awaitSettled(2);
+        consumer.closed().get(10, TimeUnit.SECONDS);
+        assertEquals("quiet", drain.outcome());
+    }
+
+    @Test
+    public void closeReturnsAtOnceWithTheDrainOff() throws Exception {
         fake.ignoreDetachesAndCloses();
         AmqpConsumer consumer = consumer(10, new Recorder());
         long start = System.nanoTime();

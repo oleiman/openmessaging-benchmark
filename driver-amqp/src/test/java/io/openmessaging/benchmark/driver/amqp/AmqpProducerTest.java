@@ -21,6 +21,8 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
 import io.vertx.proton.ProtonConnection;
@@ -31,6 +33,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -67,6 +70,7 @@ public class AmqpProducerTest {
 
     private Vertx vertx;
     private FakeAmqpBroker fake;
+    private final DeliveryCheck check = new DeliveryCheck();
     /** Pools first, then the servers, so the pools close before the servers go away. */
     private final List<AutoCloseable> toClose = new ArrayList<>();
 
@@ -94,7 +98,7 @@ public class AmqpProducerTest {
     }
 
     private AmqpProducer producer(int window, ProducerBuffer buffer) throws Exception {
-        return new AmqpProducer(attach(fake.endpoint()), window, buffer);
+        return new AmqpProducer(attach(fake.endpoint()), window, buffer, check);
     }
 
     /** The name of the one link the fake holds. */
@@ -199,6 +203,11 @@ public class AmqpProducerTest {
         Binary b = ((Data) m.getBody()).getValue();
         int from = b.getArrayOffset();
         return Arrays.copyOfRange(b.getArray(), from, from + b.getLength());
+    }
+
+    /** The check's tallies, as the driver would log them. */
+    private JsonNode tallies() throws Exception {
+        return new ObjectMapper().readTree(check.line("none", 0));
     }
 
     private static <T> T get(CompletableFuture<T> f) throws Exception {
@@ -389,7 +398,7 @@ public class AmqpProducerTest {
         List<Message> received = new CopyOnWriteArrayList<>();
         AttachedLink<ProtonSender> link = attach(limitedServer(received));
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
-        AmqpProducer p = new AmqpProducer(link, 16, buffer);
+        AmqpProducer p = new AmqpProducer(link, 16, buffer, check);
         // The producer reads the link's limit on the link's context, once it's made.
         awaitContext(link);
         CompletableFuture<Void> oversize = p.sendAsync(Optional.empty(), new byte[200]);
@@ -423,7 +432,7 @@ public class AmqpProducerTest {
 
         List<Message> received = new CopyOnWriteArrayList<>();
         AttachedLink<ProtonSender> link = attach(limitedServer(received));
-        AmqpProducer onLimited = new AmqpProducer(link, 16, buffer);
+        AmqpProducer onLimited = new AmqpProducer(link, 16, buffer, check);
         awaitContext(link);
         CompletableFuture<Void> overLink =
                 returnsAtOnce(() -> onLimited.sendAsync(Optional.empty(), new byte[200]));
@@ -462,7 +471,7 @@ public class AmqpProducerTest {
         AmqpProducer p;
         CompletableFuture<Void> early;
         try {
-            p = new AmqpProducer(link, 16, buffer);
+            p = new AmqpProducer(link, 16, buffer, check);
             early = p.sendAsync(Optional.empty(), new byte[200]);
             assertFalse("failed before the producer read the link's limit", early.isDone());
         } finally {
@@ -504,7 +513,7 @@ public class AmqpProducerTest {
                                     });
                         });
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
-        AmqpProducer p = new AmqpProducer(attach(endpoint), 1, buffer);
+        AmqpProducer p = new AmqpProducer(attach(endpoint), 1, buffer, check);
         List<CompletableFuture<Void>> sends = send(p, 3, new byte[100]);
         Thread.sleep(200);
         assertEquals(0, received.size());
@@ -570,8 +579,12 @@ public class AmqpProducerTest {
         assertEquals(0, buffer.used());
     }
 
+    /**
+     * Tests that a closed producer's link detaches once the broker has settled every message that
+     * went out, so that none of them is left in doubt, and that the messages still queued fail.
+     */
     @Test
-    public void closeDetachesTheLinkAndFailsWhatItHolds() throws Exception {
+    public void closeDetachesOnceTheBrokerHasSettledWhatWentOut() throws Exception {
         fake.holdSettlements();
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
         AmqpProducer p = producer(1, buffer);
@@ -579,13 +592,97 @@ public class AmqpProducerTest {
         awaitQueued(1, buffer, 2);
 
         p.close();
+        Thread.sleep(200);
+        assertFalse("detached with a message unsettled", p.closed().isDone());
+
+        fake.releaseSettlements(1);
+        get(sends.get(0));
         get(p.closed());
         // "detached" is the broker's answer to the link's own close; a bare detach would read as
         // the broker's.
-        for (CompletableFuture<Void> s : sends) {
-            assertEquals("link closed: detached", failure(s).getMessage());
-        }
+        assertEquals("link closed: detached", failure(sends.get(1)).getMessage());
+        assertEquals("link closed: detached", failure(sends.get(2)).getMessage());
         assertEquals(0, buffer.used());
+        JsonNode t = tallies();
+        assertEquals(1, t.get("accepted").asLong());
+        assertEquals(0, t.get("inDoubt").asLong());
+    }
+
+    /** Tests that each message's id is its producer's id and its sequence number on it. */
+    @Test
+    public void eachMessageCarriesItsProducerIdAndSequenceNumber() throws Exception {
+        ProducerBuffer buffer = new ProducerBuffer(ROOMY);
+        AmqpProducer first = producer(16, buffer);
+        for (CompletableFuture<Void> s : send(first, 3, new byte[10])) {
+            get(s);
+        }
+        AmqpProducer second = producer(16, buffer);
+        get(second.sendAsync(Optional.empty(), new byte[10]));
+
+        List<Message> received = fake.received();
+        assertEquals(4, received.size());
+        long producerId = ((UUID) received.get(0).getMessageId()).getMostSignificantBits();
+        for (int seq = 0; seq < 3; seq++) {
+            assertEquals(
+                    DeliveryCheck.messageId(producerId, seq), received.get(seq).getMessageId());
+        }
+        UUID other = (UUID) received.get(3).getMessageId();
+        assertTrue(producerId != other.getMostSignificantBits());
+        assertEquals(0, other.getLeastSignificantBits());
+    }
+
+    /** Tests that the check tallies each message the broker accepted, and each it refused. */
+    @Test
+    public void theCheckTalliesWhatTheBrokerAcceptedAndRefused() throws Exception {
+        fake.outcome(
+                m -> "reject".equals(new String(body(m), UTF_8))
+                        ? new Rejected()
+                        : Accepted.getInstance());
+        AmqpProducer p = producer(16, new ProducerBuffer(ROOMY));
+        CompletableFuture<Void> accepted = p.sendAsync(Optional.empty(), bytes("accept"));
+        CompletableFuture<Void> rejected = p.sendAsync(Optional.empty(), bytes("reject"));
+        get(accepted);
+        failure(rejected);
+
+        JsonNode t = tallies();
+        assertEquals(1, t.get("accepted").asLong());
+        assertEquals(1, t.get("refused").asLong());
+        assertEquals(0, t.get("inDoubt").asLong());
+    }
+
+    /**
+     * Tests that a message the broker settles with no outcome, as the POC does with a message still
+     * unsettled when its link detaches, is in doubt rather than refused.
+     */
+    @Test
+    public void aMessageSettledWithNoOutcomeIsInDoubt() throws Exception {
+        fake.outcome(m -> null);
+        AmqpProducer p = producer(16, new ProducerBuffer(ROOMY));
+        CompletableFuture<Void> send = p.sendAsync(Optional.empty(), new byte[10]);
+        assertEquals("settled with no outcome", failure(send).getMessage());
+
+        JsonNode t = tallies();
+        assertEquals(0, t.get("refused").asLong());
+        assertEquals(1, t.get("inDoubt").asLong());
+    }
+
+    /** Tests that a message is in doubt when its link goes before the broker settles it. */
+    @Test
+    public void aMessageUnsettledWhenItsLinkGoesIsInDoubt() throws Exception {
+        fake.holdSettlements();
+        ProducerBuffer buffer = new ProducerBuffer(ROOMY);
+        AmqpProducer p = producer(4, buffer);
+        List<CompletableFuture<Void>> sends = send(p, 6, new byte[100]);
+        // 4 are out, unsettled, and 2 wait in the buffer, never sent.
+        awaitQueued(4, buffer, 2);
+
+        fake.dropConnectionOf(linkName());
+        for (CompletableFuture<Void> s : sends) {
+            failure(s);
+        }
+        JsonNode t = tallies();
+        assertEquals(0, t.get("accepted").asLong());
+        assertEquals(4, t.get("inDoubt").asLong());
     }
 
     @Test
@@ -594,7 +691,7 @@ public class AmqpProducerTest {
         fake.holdSettlements();
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
         AttachedLink<ProtonSender> link = attach(fake.endpoint());
-        AmqpProducer p = new AmqpProducer(link, 1, buffer);
+        AmqpProducer p = new AmqpProducer(link, 1, buffer, check);
         List<CompletableFuture<Void>> sends = send(p, 3, new byte[100]);
         awaitQueued(1, buffer, 2);
 
@@ -677,7 +774,7 @@ public class AmqpProducerTest {
         assertEquals("amqp:resource-deleted: queue deleted", get(link.closed()));
 
         ProducerBuffer buffer = new ProducerBuffer(ROOMY);
-        AmqpProducer p = new AmqpProducer(link, 16, buffer);
+        AmqpProducer p = new AmqpProducer(link, 16, buffer, check);
         get(p.closed());
         assertEquals(
                 "link closed: amqp:resource-deleted: queue deleted",

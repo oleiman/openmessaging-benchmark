@@ -35,13 +35,15 @@ import org.apache.qpid.proton.message.Message;
  */
 public final class AmqpConsumer implements BenchmarkConsumer {
     private final AttachedLink<ProtonReceiver> link;
+    private final Drain drain;
     private final Context context;
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
     // Touched only on the context.
     private boolean closing;
 
-    AmqpConsumer(AttachedLink<ProtonReceiver> link) {
+    AmqpConsumer(AttachedLink<ProtonReceiver> link, Drain drain) {
         this.link = link;
+        this.drain = drain;
         this.context = link.context();
         // This may not be the context's thread, and a stage on a completed future runs on the
         // thread that adds it: so watch the link from its context.
@@ -49,15 +51,16 @@ public final class AmqpConsumer implements BenchmarkConsumer {
     }
 
     /**
-     * The handler for a receiver's deliveries. For each, it gives the Data body and the creation
-     * time to {@code callback.messageReceived}. A delivery with no creation time, or with a body
+     * The handler for a receiver's deliveries. For each, it tallies the message's id in {@code
+     * check}, and gives the Data body and the creation time to {@code callback.messageReceived}. A delivery with no creation time, or with a body
      * that isn't a Data section, goes to {@code callback.error()} instead. Either way it then
      * accepts and settles the delivery, before it returns: vertx-proton gives the credit back as
      * the handler returns, so settling later would let unsettled deliveries outgrow the credit.
      */
-    static ProtonMessageHandler handler(ConsumerCallback callback) {
+    static ProtonMessageHandler handler(ConsumerCallback callback, DeliveryCheck check) {
         return (delivery, message) -> {
             try {
+                check.received(message.getMessageId());
                 deliver(callback, message);
             } catch (RuntimeException e) {
                 // A throwing callback must not leave the delivery unsettled.
@@ -89,9 +92,14 @@ public final class AmqpConsumer implements BenchmarkConsumer {
         callback.messageReceived(payload, creationTime);
     }
 
-    /** Starts the link's detach and returns. {@link #closed()} completes once the link is gone. */
+    /**
+     * Waits for the worker's {@link Drain}, which only the first close on a worker does, then
+     * starts the link's detach and returns. {@link #closed()} completes once the link is gone. The
+     * wait blocks, so call this from OMB's threads, never from an event loop.
+     */
     @Override
     public void close() {
+        drain.await();
         context.runOnContext(
                 v -> {
                     if (!closing && !closed.isDone()) {

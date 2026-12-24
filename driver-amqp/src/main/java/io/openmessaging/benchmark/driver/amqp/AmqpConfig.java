@@ -40,6 +40,17 @@ public class AmqpConfig {
     public int consumerCredit = 32;
     public int declareConcurrency = 16;
     public long closeTimeoutMs = 60_000;
+    /**
+     * How long a worker's consumers must go without a delivery, at the first consumer close, before
+     * they detach: long enough to tell an empty queue from a slow one. See {@link Drain}.
+     */
+    public long drainIdleMs = 5_000;
+    /**
+     * The most the first consumer close on a worker waits for its consumers to go quiet, on top of
+     * {@link #closeTimeoutMs}; 0 turns the drain off. The two must leave OMB's stop-all inside
+     * its 300 s request timeout.
+     */
+    public long drainTimeoutMs = 60_000;
 
     private static final ObjectMapper mapper =
             new ObjectMapper(new YAMLFactory())
@@ -64,6 +75,12 @@ public class AmqpConfig {
         }
         if (closeTimeoutMs < 1) {
             throw new IllegalArgumentException("closeTimeoutMs must be at least 1");
+        }
+        if (drainIdleMs < 1) {
+            throw new IllegalArgumentException("drainIdleMs must be at least 1");
+        }
+        if (drainTimeoutMs < 0) {
+            throw new IllegalArgumentException("drainTimeoutMs must not be negative");
         }
         if (producerBufferBytes < 0) {
             throw new IllegalArgumentException("producerBufferBytes must not be negative");

@@ -27,11 +27,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.qpid.proton.amqp.Binary;
 import org.apache.qpid.proton.amqp.UnsignedLong;
 import org.apache.qpid.proton.amqp.messaging.Accepted;
 import org.apache.qpid.proton.amqp.messaging.Data;
 import org.apache.qpid.proton.amqp.messaging.Modified;
+import org.apache.qpid.proton.amqp.messaging.Outcome;
 import org.apache.qpid.proton.amqp.messaging.Rejected;
 import org.apache.qpid.proton.amqp.messaging.Released;
 import org.apache.qpid.proton.amqp.messaging.Target;
@@ -53,6 +55,10 @@ import org.apache.qpid.proton.message.Message;
  * <p>A send's future completes when the broker settles it as accepted, and fails when the broker
  * settles it any other way. Once the link is gone (see {@link AttachedLink#closed()}), every
  * message it held fails, queued or unsettled.
+ *
+ * <p>Each message's id is the producer's id and the message's sequence number on it, and the
+ * producer tallies each message that goes out, and how the broker settles it, in the worker's
+ * {@link DeliveryCheck}.
  *
  * <p>Once {@link #close()} has been called, on any thread, a send throws an {@link
  * IllegalStateException} at once, without taking room in the buffer, as Kafka's producer does
@@ -80,6 +86,10 @@ public final class AmqpProducer implements BenchmarkProducer {
     /** The queue the link sends to: its target's address, set when the pool made the link. */
     private final String queue;
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
+    private final DeliveryCheck check;
+    private final long producerId;
+    /** The sequence number of the next message. */
+    private final AtomicLong nextSeq = new AtomicLong();
     /** The link's credit, as the context last saw it. */
     private volatile int credit;
     /**
@@ -98,12 +108,15 @@ public final class AmqpProducer implements BenchmarkProducer {
     private final Deque<Send> queued = new ArrayDeque<>();
     /** Sends gone out that the broker hasn't settled, oldest first. */
     private final Set<Send> unsettled = new LinkedHashSet<>();
-    /** Set once {@link #close()} has started the detach: nothing more goes out. */
+    /** Set once {@link #close()} has run here: nothing more goes out. */
     private boolean closing;
+    /** Set once the detach has started, when nothing that went out is left unsettled. */
+    private boolean detaching;
     /** Why the link is gone, once it is. */
     private String closedReason;
 
-    AmqpProducer(AttachedLink<ProtonSender> link, int window, ProducerBuffer buffer) {
+    AmqpProducer(
+            AttachedLink<ProtonSender> link, int window, ProducerBuffer buffer, DeliveryCheck check) {
         if (window < 1) {
             throw new IllegalArgumentException("window must be at least 1, got " + window);
         }
@@ -112,6 +125,8 @@ public final class AmqpProducer implements BenchmarkProducer {
         this.context = link.context();
         this.window = window;
         this.buffer = buffer;
+        this.check = check;
+        this.producerId = check.newProducerId();
         // Read here, maybe off the context: the pool set the target as it made the link, and
         // nothing changes it once the attach has completed.
         this.queue =
@@ -124,8 +139,9 @@ public final class AmqpProducer implements BenchmarkProducer {
     }
 
     /**
-     * Sends {@code payload} as one Data section, with its creation time now. Blocks while the
-     * buffer has no room for it. The key is ignored.
+     * Sends {@code payload} as one Data section, with its creation time now and its message-id
+     * from {@link DeliveryCheck#messageId}. Blocks while the buffer has no room for it. The key is
+     * ignored.
      *
      * <p>A message that encodes to more than the broker takes fails at once, without being sent and
      * without waiting for room: over {@link BrokerLimits#MAX_MESSAGE_BYTES}, or over the link's
@@ -142,7 +158,9 @@ public final class AmqpProducer implements BenchmarkProducer {
         if (closeCalled) {
             throw producerClosed();
         }
+        long seq = nextSeq.getAndIncrement();
         Message message = Message.Factory.create();
+        message.setMessageId(DeliveryCheck.messageId(producerId, seq));
         message.setBody(new Data(new Binary(payload)));
         message.setCreationTime(System.currentTimeMillis());
         int encodedBytes = message.encode(new DroppingWritableBuffer());
@@ -170,7 +188,7 @@ public final class AmqpProducer implements BenchmarkProducer {
             buffer.release(charge);
             throw producerClosed();
         }
-        Send send = new Send(message, encodedBytes, charge);
+        Send send = new Send(message, seq, encodedBytes, charge);
         context.runOnContext(v -> enqueue(send));
         return send.future;
     }
@@ -184,8 +202,10 @@ public final class AmqpProducer implements BenchmarkProducer {
     }
 
     /**
-     * Starts the link's detach and returns. From here on, {@link #sendAsync} throws an {@link
-     * IllegalStateException}. {@link #closed()} completes once the link is gone.
+     * Stops sending and returns. From here on, {@link #sendAsync} throws an {@link
+     * IllegalStateException}, and nothing more goes out. The link detaches once the broker has
+     * settled each message that went out, so that none is left in doubt; the driver's close bounds
+     * that wait. {@link #closed()} completes once the link is gone.
      */
     @Override
     public void close() {
@@ -194,9 +214,7 @@ public final class AmqpProducer implements BenchmarkProducer {
                 v -> {
                     if (closedReason == null && !closing) {
                         closing = true;
-                        // Not detach(): that leaves the link active on this side, and the pool
-                        // would take the broker's answer for a detach the broker started.
-                        sender.close();
+                        detachOnceSettled();
                     }
                 });
     }
@@ -243,6 +261,16 @@ public final class AmqpProducer implements BenchmarkProducer {
         }
     }
 
+    /** Once closing, detaches as soon as nothing that went out is left unsettled. */
+    private void detachOnceSettled() {
+        if (closing && !detaching && closedReason == null && unsettled.isEmpty()) {
+            detaching = true;
+            // Not detach(): that leaves the link active on this side, and the pool would take the
+            // broker's answer for a detach the broker started.
+            sender.close();
+        }
+    }
+
     /** Sends the queued messages, oldest first, while the window and the credit allow. */
     private void pump() {
         while (closedReason == null
@@ -253,6 +281,7 @@ public final class AmqpProducer implements BenchmarkProducer {
             Send send = queued.poll();
             buffer.release(send.charge);
             unsettled.add(send);
+            check.sent(producerId, send.seq);
             sender.send(send.message, delivery -> updated(send, delivery));
         }
         credit = sender.getCredit();
@@ -265,11 +294,18 @@ public final class AmqpProducer implements BenchmarkProducer {
         }
         DeliveryState state = delivery.getRemoteState();
         if (state instanceof Accepted) {
+            check.accepted(producerId, send.seq);
             send.future.complete(null);
         } else {
+            // Rejected, released or modified: the broker didn't take it. With no outcome, it may
+            // have, so the message stays in doubt.
+            if (state instanceof Outcome) {
+                check.refused(producerId, send.seq);
+            }
             send.future.completeExceptionally(new IOException(outcome(state)));
         }
         pump();
+        detachOnceSettled();
     }
 
     private void linkClosed(String reason) {
@@ -322,13 +358,15 @@ public final class AmqpProducer implements BenchmarkProducer {
     /** One message, from {@link #sendAsync} until the broker settles it or the link goes. */
     private static final class Send {
         final Message message;
+        final long seq;
         final int encodedBytes;
         /** The room it holds in the buffer until it goes out. */
         final int charge;
         final CompletableFuture<Void> future = new CompletableFuture<>();
 
-        Send(Message message, int encodedBytes, int charge) {
+        Send(Message message, long seq, int encodedBytes, int charge) {
             this.message = message;
+            this.seq = seq;
             this.encodedBytes = encodedBytes;
             this.charge = charge;
         }

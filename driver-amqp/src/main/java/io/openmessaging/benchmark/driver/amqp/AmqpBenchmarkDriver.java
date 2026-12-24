@@ -48,6 +48,8 @@ import org.slf4j.LoggerFactory;
  * that the brokers can grant every link the window or credit it asks for (see {@link
  * BrokerLimits}).
  *
+ * <p>The driver keeps the worker's part of the {@link DeliveryCheck}, and logs it as it closes.
+ *
  * <p>Threads: a producer's {@code sendAsync} blocks while the producers' shared buffer is full, so
  * call it from OMB's threads only (see {@link AmqpProducer}). Consumer callbacks run on Vert.x's
  * event loops.
@@ -74,6 +76,10 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
     private final Object creditReportLock = new Object();
     private volatile boolean creditReported;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final DeliveryCheck check = new DeliveryCheck();
+    private Drain drain;
+    /** What close logged for the delivery check; null until then. */
+    private volatile String deliveryCheckLine;
 
     /**
      * Reads the config and opens one connection to every AMQP endpoint, then closes it. An
@@ -83,6 +89,7 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
     @Override
     public void initialize(File configurationFile, StatsLogger statsLogger) throws IOException {
         cfg = AmqpConfig.read(configurationFile);
+        drain = new Drain(check::deliveries, cfg.drainIdleMs, cfg.drainTimeoutMs);
         int senderLinks = BrokerLimits.senderLinksPerConnection(cfg);
         int receiverLinks = BrokerLimits.receiverLinksPerConnection(cfg);
         // Link names start with their pool's container id, and every worker gets the same config:
@@ -168,7 +175,7 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
                 .thenApply(
                         link -> {
                             AmqpProducer producer =
-                                    new AmqpProducer(link, cfg.producerWindow, buffer);
+                                    new AmqpProducer(link, cfg.producerWindow, buffer, check);
                             producers.add(producer);
                             return new Producer(producer);
                         });
@@ -197,10 +204,10 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
             return refused;
         }
         return receiverPool
-                .attachReceiver(topic, cfg.consumerCredit, AmqpConsumer.handler(consumerCallback))
+                .attachReceiver(topic, cfg.consumerCredit, AmqpConsumer.handler(consumerCallback, check))
                 .thenApply(
                         link -> {
-                            AmqpConsumer consumer = new AmqpConsumer(link);
+                            AmqpConsumer consumer = new AmqpConsumer(link, drain);
                             consumers.add(consumer);
                             return consumer;
                         });
@@ -211,12 +218,19 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
      * Vert.x, in at most {@code closeTimeoutMs} in all. The links, and then the connections, get
      * at most half of what is left of that time each, so a broker that never answers leaves time
      * for what comes after. Connections still open after their share are dropped, and the driver
-     * logs how many links and connections the brokers hadn't let go of.
+     * logs how many links and connections the brokers hadn't let go of. Then it logs the delivery
+     * check's line, like {@code AMQP delivery check: {"accepted":300084,...}}.
+     *
+     * <p>A worker with consumers drains first (see {@link Drain}), outside that budget. OMB closes
+     * the consumers before the driver, and the first of those closes waits for the drain already.
      */
     @Override
     public void close() {
         if (vertx == null || !closed.compareAndSet(false, true)) {
             return;
+        }
+        if (!consumers.isEmpty()) {
+            drain.await();
         }
         long start = System.nanoTime();
         long deadline = start + TimeUnit.MILLISECONDS.toNanos(cfg.closeTimeoutMs);
@@ -272,6 +286,13 @@ public final class AmqpBenchmarkDriver implements BenchmarkDriver {
         if (!vertxClosed) {
             log.warn("Vert.x still closing {} ms after the driver's close began", elapsedMs);
         }
+        deliveryCheckLine = check.line(drain.outcome(), drain.waitedMs());
+        log.info("AMQP delivery check: {}", deliveryCheckLine);
+    }
+
+    /** The delivery check's line, as {@link #close()} logged it; null until then. */
+    String deliveryCheckLine() {
+        return deliveryCheckLine;
     }
 
     private int connectionCount() {

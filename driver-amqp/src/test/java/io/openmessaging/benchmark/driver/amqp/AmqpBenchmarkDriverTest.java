@@ -21,6 +21,8 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.openmessaging.benchmark.driver.BenchmarkConsumer;
 import io.openmessaging.benchmark.driver.BenchmarkProducer;
 import io.openmessaging.benchmark.driver.ConsumerCallback;
@@ -172,6 +174,11 @@ public class AmqpBenchmarkDriverTest {
         return Pattern.compile(Pattern.quote(endpoint) + "(?!\\d)").matcher(message).find();
     }
 
+    /** The delivery check's tallies, as the driver logged them as it closed. */
+    private static JsonNode tallies(AmqpBenchmarkDriver d) throws IOException {
+        return new ObjectMapper().readTree(d.deliveryCheckLine());
+    }
+
     private static <T> T get(CompletableFuture<T> f) throws Exception {
         return f.get(10, TimeUnit.SECONDS);
     }
@@ -199,7 +206,7 @@ public class AmqpBenchmarkDriverTest {
     @Test
     public void runsAWorkloadEndToEnd() throws Exception {
         fake.routeToReceivers();
-        AmqpBenchmarkDriver driver = driver("topicNamePrefix: orders\n");
+        AmqpBenchmarkDriver driver = driver("topicNamePrefix: orders\ndrainIdleMs: 200\n");
         assertEquals("orders", driver.getTopicNamePrefix());
         List<String> queues = new ArrayList<>();
         List<CompletableFuture<Void>> declares = new ArrayList<>();
@@ -268,6 +275,13 @@ public class AmqpBenchmarkDriverTest {
         // The fake answers every close, so no part of the 60 s budget runs out.
         long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         assertTrue("close took " + ms + " ms", ms < 5000);
+        JsonNode t = tallies(driver);
+        assertEquals(30, t.get("accepted").asLong());
+        assertEquals(0, t.get("inDoubt").asLong());
+        assertEquals(30, t.get("received").asLong());
+        assertEquals(0, t.get("unidentified").asLong());
+        assertEquals(t.get("acceptedHash").asText(), t.get("receivedHash").asText());
+        assertEquals("quiet", t.get("drain").asText());
         // OMB's producer threads go on sending until their pass over their producers ends.
         for (BenchmarkProducer p : producers) {
             assertThrows(
@@ -275,6 +289,62 @@ public class AmqpBenchmarkDriverTest {
                     () -> p.sendAsync(Optional.empty(), new byte[] {0}));
         }
         awaitEveryConnectionClosed();
+    }
+
+    /**
+     * Tests that the tallies of a worker with the producers and of a worker with the consumers
+     * agree, count and hash, when the broker delivers each message it accepted once to one of a
+     * queue's competing consumers.
+     */
+    @Test
+    public void talliesOfAProducerWorkerAndAConsumerWorkerAgree() throws Exception {
+        fake.routeToReceivers();
+        AmqpBenchmarkDriver producing = driver("drainIdleMs: 200\n");
+        AmqpBenchmarkDriver consuming = driver("drainIdleMs: 200\n");
+        Recorder recorder = new Recorder();
+        for (int i = 0; i < 3; i++) {
+            get(consuming.createConsumer("q", "sub", recorder));
+        }
+        List<BenchmarkProducer> producers =
+                Arrays.asList(get(producing.createProducer("q")), get(producing.createProducer("q")));
+        List<CompletableFuture<Void>> sends = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            sends.add(producers.get(i % 2).sendAsync(Optional.empty(), new byte[] {(byte) i}));
+        }
+        for (CompletableFuture<Void> s : sends) {
+            get(s);
+        }
+        await(() -> recorder.payloads.size() == 100);
+        producing.close();
+        consuming.close();
+
+        JsonNode sent = tallies(producing);
+        JsonNode got = tallies(consuming);
+        assertEquals(100, sent.get("accepted").asLong());
+        assertEquals(0, sent.get("received").asLong());
+        assertEquals(100, got.get("received").asLong());
+        assertEquals(0, got.get("accepted").asLong());
+        assertEquals(sent.get("acceptedHash").asText(), got.get("receivedHash").asText());
+        // A worker with no consumers has nothing to drain.
+        assertEquals("none", sent.get("drain").asText());
+        assertEquals("quiet", got.get("drain").asText());
+    }
+
+    /** Tests that a message the broker never settles is in doubt once the driver has closed. */
+    @Test
+    public void aMessageTheBrokerNeverSettlesIsInDoubt() throws Exception {
+        fake.holdSettlements();
+        AmqpBenchmarkDriver driver = driver("closeTimeoutMs: 500\n");
+        BenchmarkProducer producer = get(driver.createProducer("q"));
+        for (int i = 0; i < 3; i++) {
+            producer.sendAsync(Optional.empty(), new byte[] {(byte) i});
+        }
+        await(() -> fake.received().size() == 3);
+        driver.close();
+
+        JsonNode t = tallies(driver);
+        assertEquals(0, t.get("accepted").asLong());
+        assertEquals(3, t.get("inDoubt").asLong());
     }
 
     @Test
@@ -310,7 +380,7 @@ public class AmqpBenchmarkDriverTest {
 
     @Test
     public void closeIsBoundedWhenTheBrokerNeverAnswers() throws Exception {
-        AmqpBenchmarkDriver driver = driver("closeTimeoutMs: 500\n");
+        AmqpBenchmarkDriver driver = driver("closeTimeoutMs: 500\ndrainIdleMs: 100\n");
         List<CompletableFuture<BenchmarkProducer>> producerAttaches = new ArrayList<>();
         List<CompletableFuture<BenchmarkConsumer>> consumerAttaches = new ArrayList<>();
         for (int i = 0; i < 200; i++) {

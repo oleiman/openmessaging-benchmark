@@ -419,6 +419,11 @@ def created(log, what):
     return (int(m[1]), float(m[2])) if m else None
 
 
+def delivery_checks(log):
+    """Each "AMQP delivery check: {...}" line the driver logged as it closed, parsed."""
+    return [json.loads(m[1]) for m in re.finditer(r"AMQP delivery check: (\{.*\})", log)]
+
+
 def problems(log):
     """WARN and ERROR lines, up to the Stop All that ends the run."""
     lines = log.splitlines()
@@ -500,6 +505,7 @@ if result:
     sent = sum(result.get("sent", []))
     consumed = sum(result.get("consumed", []))
     failed = result.get("publishFailed", [])
+    consume_failed = result.get("consumeFailed", [])
     pub99 = result.get("publishLatency99pct", [])
     e2e99 = result.get("endToEndLatency99pct", [])
     say(f"test phase, from result.json: {periods} periods of {sample_s:g} s")
@@ -511,8 +517,8 @@ if result:
         f"{k[:-4]} {sum(v) / len(v):.0f} msg/s" for k, v in rates.items() if v)
         + (f" (target {target[1]} msg/s)" if target else ""))
     say(f"  publish errors per period: {failed}")
-    say("  (OMB's period lines here carry no error count, and its ensemble drops the consumers'"
-        " errors: one shows as consumed falling short of sent)")
+    say(f"  consume errors per period: {consume_failed}")
+    say("  (OMB's period lines here carry no error count: these come from result.json)")
     for name, series in (("publish", pub99), ("end-to-end", e2e99)):
         if series:
             say(f"  {name} latency p99 per period: {len(series)} values, {min(series):.2f} to {max(series):.2f} ms")
@@ -523,11 +529,36 @@ if result:
         f" end-to-end p50 {result.get('aggregatedEndToEndLatency50pct', 0):.2f} ms,"
         f" p99 {result.get('aggregatedEndToEndLatency99pct', 0):.2f} ms")
     checks.append(("every period reports 0 publish errors", periods > 0 and not any(failed)))
+    checks.append(("every period reports 0 consume errors", periods > 0 and not any(consume_failed)))
     checks.append(("publishLatency99pct and endToEndLatency99pct are non-empty", bool(pub99) and bool(e2e99)))
     checks.append(("consumed is within 1% of sent", sent > 0 and abs(consumed - sent) <= sent / 100))
 else:
     say("test phase: no result.json")
     checks.append(("result.json written", False))
+# Each worker's tallies, added up: counts as they are, hashes modulo 2^64.
+reports = {port: delivery_checks(log) for port, log in workers.items()}
+counts = dict.fromkeys(("accepted", "refused", "inDoubt", "received", "unidentified"), 0)
+hashes = dict.fromkeys(("acceptedHash", "inDoubtHash", "receivedHash"), 0)
+for report in (r for rs in reports.values() for r in rs):
+    for k in counts:
+        counts[k] += report[k]
+    for k in hashes:
+        hashes[k] = (hashes[k] + int(report[k], 16)) % 2**64
+exactly_once = (counts["accepted"] == counts["received"]
+                and hashes["acceptedHash"] == hashes["receivedHash"]
+                and counts["unidentified"] == 0)
+say("delivery check, every worker's tallies added up:")
+say(f"  accepted {counts['accepted']}, received {counts['received']}; in doubt {counts['inDoubt']},"
+    f" refused {counts['refused']}, unidentified {counts['unidentified']}")
+say(f"  hashes: accepted {hashes['acceptedHash']:016x}, received {hashes['receivedHash']:016x}")
+for port, rs in reports.items():
+    say(f"  worker {port}: " + ("; ".join(
+        f"drain {r['drain']}" + (f" after {r['drainMs']} ms" if r["drain"] in ("quiet", "cut-off") else "")
+        for r in rs) if rs else "no delivery check line"))
+checks.append(("every worker logged one delivery check", all(len(rs) == 1 for rs in reports.values())))
+checks.append(("each accepted message was received exactly once, and none was in doubt",
+               exactly_once and counts["inDoubt"] == 0 and counts["accepted"] > 0))
+
 if "Timed out waiting for consumers to be ready" in bench:
     say("probe: OMB timed out waiting for the consumers to be ready")
 elif "All consumers are ready" in bench:
