@@ -210,6 +210,7 @@ public class SwarmWorker implements Worker {
         PeriodStats stats = new PeriodStats();
         individualStats.forEach(is -> {
             stats.errors += is.errors;
+            stats.pollErrors += is.pollErrors;
             stats.messagesSent += is.messagesSent;
             stats.bytesSent += is.bytesSent;
             stats.messagesReceived += is.messagesReceived;
