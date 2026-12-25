@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -232,6 +233,33 @@ public class AmqpConsumerTest {
         assertEquals(
                 json.readTree(producers.line("none", 0)).get("acceptedHash").asText(),
                 got.get("receivedHash").asText());
+    }
+
+    /**
+     * Tests that the check reads each delivery's header as the broker sent it: first-acquirer
+     * marks a first delivery, and a delivery with no header reads as the spec's defaults,
+     * first-acquirer false and delivery-count 0.
+     */
+    @Test
+    public void theCheckReadsEachDeliverysHeader() throws Exception {
+        consumer(10, new Recorder());
+        UUID id = DeliveryCheck.messageId(new DeliveryCheck().newProducerId(), 0);
+        Message first = message(new byte[] {1}, 1234);
+        first.setFirstAcquirer(true);
+        Message counted = message(new byte[] {1}, 1234);
+        counted.setDeliveryCount(1);
+        Message noHeader = message(new byte[] {1}, 1234);
+        List<Message> messages = Arrays.asList(first, counted, noHeader);
+        for (Message m : messages) {
+            m.setMessageId(id);
+        }
+        fake.feed("q", messages);
+        awaitSettled(3);
+
+        JsonNode got = new ObjectMapper().readTree(check.line("none", 0));
+        assertEquals(3, got.get("received").asLong());
+        assertEquals(1, got.get("firstReceived").asLong());
+        assertEquals(1, got.get("uncountedRepeats").asLong());
     }
 
     /**

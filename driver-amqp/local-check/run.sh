@@ -537,27 +537,39 @@ else:
     checks.append(("result.json written", False))
 # Each worker's tallies, added up: counts as they are, hashes modulo 2^64.
 reports = {port: delivery_checks(log) for port, log in workers.items()}
-counts = dict.fromkeys(("accepted", "refused", "inDoubt", "received", "unidentified"), 0)
-hashes = dict.fromkeys(("acceptedHash", "inDoubtHash", "receivedHash"), 0)
+counts = dict.fromkeys(("accepted", "refused", "inDoubt", "received", "firstReceived",
+                        "uncountedRepeats", "unidentified"), 0)
+hashes = dict.fromkeys(("acceptedHash", "inDoubtHash", "receivedHash", "firstReceivedHash"), 0)
 for report in (r for rs in reports.values() for r in rs):
     for k in counts:
         counts[k] += report[k]
     for k in hashes:
         hashes[k] = (hashes[k] + int(report[k], 16)) % 2**64
-exactly_once = (counts["accepted"] == counts["received"]
-                and hashes["acceptedHash"] == hashes["receivedHash"]
+# A broker that marks redeliveries marks each message's first delivery
+# first-acquirer: then the first deliveries must match the accepted messages,
+# and the repeats, which may come, must each have a delivery-count.
+marked = counts["firstReceived"] > 0
+got = "firstReceived" if marked else "received"
+exactly_once = (counts["accepted"] == counts[got]
+                and hashes["acceptedHash"] == hashes[got + "Hash"]
                 and counts["unidentified"] == 0)
 say("delivery check, every worker's tallies added up:")
-say(f"  accepted {counts['accepted']}, received {counts['received']}; in doubt {counts['inDoubt']},"
-    f" refused {counts['refused']}, unidentified {counts['unidentified']}")
-say(f"  hashes: accepted {hashes['acceptedHash']:016x}, received {hashes['receivedHash']:016x}")
+say(f"  accepted {counts['accepted']}, received {counts['received']}"
+    + (f" ({counts['firstReceived']} first deliveries, {counts['received'] - counts['firstReceived']}"
+       f" repeats, {counts['uncountedRepeats']} of them with delivery-count 0)" if marked else "")
+    + f"; in doubt {counts['inDoubt']}, refused {counts['refused']}, unidentified {counts['unidentified']}")
+say(f"  hashes: accepted {hashes['acceptedHash']:016x},"
+    f" {'first deliveries' if marked else 'received'} {hashes[got + 'Hash']:016x}")
 for port, rs in reports.items():
     say(f"  worker {port}: " + ("; ".join(
         f"drain {r['drain']}" + (f" after {r['drainMs']} ms" if r["drain"] in ("quiet", "cut-off") else "")
         for r in rs) if rs else "no delivery check line"))
 checks.append(("every worker logged one delivery check", all(len(rs) == 1 for rs in reports.values())))
-checks.append(("each accepted message was received exactly once, and none was in doubt",
+checks.append(("each accepted message's first delivery was received exactly once, and none was in doubt"
+               if marked else "each accepted message was received exactly once, and none was in doubt",
                exactly_once and counts["inDoubt"] == 0 and counts["accepted"] > 0))
+if marked:
+    checks.append(("every repeat had a delivery-count", counts["uncountedRepeats"] == 0))
 
 if "Timed out waiting for consumers to be ready" in bench:
     say("probe: OMB timed out waiting for the consumers to be ready")

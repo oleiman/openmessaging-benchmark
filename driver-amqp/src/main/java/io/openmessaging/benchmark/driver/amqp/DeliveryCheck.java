@@ -27,10 +27,13 @@ import java.util.concurrent.atomic.LongAdder;
  * brokers accepted exactly once. Each message carries its producer's id and its sequence number on
  * that producer, as its message-id (see {@link #messageId}). A worker tallies the messages its
  * producers sent, those of them the brokers accepted or refused, and the deliveries its consumers
- * received. A tally is a count and a sum of a hash of each message's id, so the tallies of every
- * worker in a run add up: the run delivered each accepted message exactly once when the received
- * count and hash equal the accepted ones. The driver logs the tallies as it closes (see {@link
- * #line}).
+ * received: all of them, and apart, those marked first-acquirer. A tally is a count and a sum of a
+ * hash of each message's id, so the tallies of every worker in a run add up: the run delivered
+ * each accepted message exactly once when the received count and hash equal the accepted ones. A
+ * broker that marks redeliveries marks each message's first delivery first-acquirer, and no other.
+ * Then the first deliveries' count and hash equal the accepted ones when each accepted message
+ * came once as a first delivery, and the other deliveries are repeats. The driver logs the tallies
+ * as it closes (see {@link #line}).
  *
  * <p>For each producer, the hash is a bijection of the sequence number, so no two of its messages
  * hash alike; and a sum, unlike an exclusive or, can't cancel a duplicate out. A message sent with
@@ -50,6 +53,8 @@ final class DeliveryCheck {
     private final Tally accepted = new Tally();
     private final Tally refused = new Tally();
     private final Tally received = new Tally();
+    private final Tally firstReceived = new Tally();
+    private final LongAdder uncountedRepeats = new LongAdder();
     private final LongAdder unidentified = new LongAdder();
 
     /** An id for a new producer: unique on this worker, and, being random, across workers. */
@@ -76,13 +81,23 @@ final class DeliveryCheck {
     }
 
     /**
-     * Tallies a delivery by its message-id. One that isn't a UUID, so not one {@link #messageId}
-     * made, is unidentified.
+     * Tallies a delivery by its message-id and its header's first-acquirer and delivery-count. One
+     * whose message-id isn't a UUID, so not one {@link #messageId} made, is unidentified, and
+     * counts in no other tally. Of the rest, one marked first-acquirer is a first delivery. One
+     * that isn't is a repeat, if the broker marks redeliveries, and with a delivery-count of 0, a
+     * repeat whose header counts no earlier delivery. From a broker that doesn't mark them, every
+     * delivery with a delivery-count of 0 counts as such a repeat.
      */
-    void received(Object messageId) {
+    void received(Object messageId, boolean firstAcquirer, long deliveryCount) {
         if (messageId instanceof UUID) {
             UUID id = (UUID) messageId;
-            received.add(hash(id.getMostSignificantBits(), id.getLeastSignificantBits()));
+            long h = hash(id.getMostSignificantBits(), id.getLeastSignificantBits());
+            received.add(h);
+            if (firstAcquirer) {
+                firstReceived.add(h);
+            } else if (deliveryCount == 0) {
+                uncountedRepeats.increment();
+            }
         } else {
             unidentified.increment();
         }
@@ -107,6 +122,9 @@ final class DeliveryCheck {
         m.put("inDoubtHash", hex(sent.hash.sum() - accepted.hash.sum() - refused.hash.sum()));
         m.put("received", received.count.sum());
         m.put("receivedHash", hex(received.hash.sum()));
+        m.put("firstReceived", firstReceived.count.sum());
+        m.put("firstReceivedHash", hex(firstReceived.hash.sum()));
+        m.put("uncountedRepeats", uncountedRepeats.sum());
         m.put("unidentified", unidentified.sum());
         m.put("drain", drain);
         m.put("drainMs", drainMs);

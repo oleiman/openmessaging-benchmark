@@ -31,13 +31,15 @@ This driver runs OpenMessaging Benchmark workloads against AMQP 1.0 queues on th
 
 ## The delivery check
 
-The driver checks that a run delivers each message the brokers accepted exactly once, however many producers and consumers share a queue, and whichever workers they run on.
+The driver checks that a run delivers each message the brokers accepted, however many producers and consumers share a queue, and whichever workers they run on: exactly once, or, from a broker that marks redeliveries, at least once, with the repeats counted.
 
 - Each message's AMQP `message-id` is a UUID: its producer's id, which is random, in the high 64 bits, and the message's sequence number on that producer in the low 64 bits. That's 16 more bytes per message.
 - Each worker tallies the messages its producers sent, and how the brokers settled them, and the deliveries its consumers received. A tally is a count and a 64-bit sum of a hash of each message's id, so the tallies of all a run's workers add up. A sum, unlike an exclusive or, can't cancel out a message received twice.
 - At a run's end, the first consumer close on a worker waits until the worker's consumers have gone `drainIdleMs` without a delivery, for at most `drainTimeoutMs`. So the consumers receive what the queues still held when the producers stopped. And a producer's link detaches only once the broker has settled every send that went out, so none is left in doubt, unless the brokers take more than half of `closeTimeoutMs` to settle them.
 
-As its driver closes, each worker logs one line. These two are from a run of the local check, whose first worker has only producers and whose second has only consumers:
+A broker that marks redeliveries, as the POC does by default (`queue_default_mark_redeliveries`), sets `first-acquirer` on each message's first delivery and on no other, and counts in `delivery-count` each earlier delivery that a failure cut off. So the workers also tally the deliveries marked `first-acquirer` on their own, and count the other deliveries whose `delivery-count` is 0. With the marks, the check reads the first deliveries in place of all of them: a queue that delivers at least once may deliver a message again, and such repeats don't count against it.
+
+As its driver closes, each worker logs one line. These two are from a run of the local check, whose first worker has only producers and whose second has only consumers, with a driver from before it tallied first deliveries, so without `firstReceived`, `firstReceivedHash` and `uncountedRepeats`:
 
 ```
 AMQP delivery check: {"accepted":906553,"acceptedHash":"5956b8fe3f87feff","refused":0,"inDoubt":0,"inDoubtHash":"0000000000000000","received":0,"receivedHash":"0000000000000000","unidentified":0,"drain":"none","drainMs":0}
@@ -46,12 +48,13 @@ AMQP delivery check: {"accepted":0,"acceptedHash":"0000000000000000","refused":0
 
 The tallies cover the driver's whole life, warmup included, so they count more messages than OMB's results do.
 
-Add up the lines of all a run's workers, counts as they are and hashes modulo 2^64. Then:
+Add up the lines of all a run's workers, counts as they are and hashes modulo 2^64. If any delivery was marked first (`firstReceived` above 0), read `firstReceived` and `firstReceivedHash` for `received` and `receivedHash` below: then `received` less `firstReceived` is the repeats, and "received twice" means marked first twice. Then:
 
 - `received` and `receivedHash` equal `accepted` and `acceptedHash`: each message the brokers accepted was received exactly once.
 - Equal counts but different hashes: some messages were lost, and as many others were received twice, or were in doubt and the brokers did take them.
-- `received` short of `accepted`: messages were lost, or were still in the queues, if a worker's drain was `cut-off` or `off`.
-- `received` over `accepted`: messages were received twice, or were in doubt and the brokers did take them, or were refused and delivered anyway. After a `cut-off` drain, a message delivered to a consumer as it detached can come again to a competing consumer still attached, and count twice.
+- `received` short of `accepted`: messages were lost, or were still in the queues, if a worker's drain was `cut-off` or `off`. With the marks, also first deliveries that a lost connection cut off, which come again as repeats.
+- `received` over `accepted`: messages were received twice, or were in doubt and the brokers did take them, or were refused and delivered anyway. Without the marks, after a `cut-off` drain, a message delivered to a consumer as it detached can come again to a competing consumer still attached, and count twice.
+- `uncountedRepeats`: with the marks, repeats whose `delivery-count` is 0, so whose header counts no earlier delivery. It should be 0, but after a `cut-off` drain, a message released as its consumer detached comes again with no failure counted. Without the marks, it counts every delivery whose `delivery-count` is 0, and means nothing.
 - `inDoubt`: sent, but the broker settled them with no outcome, or their link went before it settled them. The broker may have taken them. `received` and `receivedHash` equal to `accepted` plus `inDoubt`, and `acceptedHash` plus `inDoubtHash`, mean it took every one of them, and each message was received once.
 - `refused`: settled as rejected, released or modified. The broker didn't take them.
 - `unidentified`: deliveries whose message-id isn't a UUID, so isn't one of this driver's. A UUID from elsewhere counts as received.
@@ -137,7 +140,7 @@ It exits 0 if the benchmark finished, met every check, and left nothing running.
 - every period reports 0 publish errors, and 0 consume errors. The fork's period lines carry no error count, so the check reads `publishFailed` and `consumeFailed` in `result.json`;
 - `publishLatency99pct` and `endToEndLatency99pct` are non-empty;
 - the messages consumed are within 1% of those sent;
-- each worker logged one delivery check line, and their sum shows messages accepted, each received exactly once, with none in doubt and no delivery unidentified (see [the delivery check](#the-delivery-check)).
+- each worker logged one delivery check line, and their sum shows messages accepted, each received exactly once, with none in doubt and no delivery unidentified. With a broker that marks redeliveries, it's each message's first delivery that must come exactly once, and every repeat must have a `delivery-count` (see [the delivery check](#the-delivery-check)).
 
 The heap per link is a worker's heap growth ÷ the links it holds. Three things to know when reading it:
 

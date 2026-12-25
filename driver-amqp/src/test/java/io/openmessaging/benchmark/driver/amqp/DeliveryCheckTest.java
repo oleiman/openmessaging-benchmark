@@ -51,8 +51,8 @@ public class DeliveryCheckTest {
         }
         // In another order, as competing consumers would see them.
         for (long seq = 2; seq >= 0; seq--) {
-            consumers.received(DeliveryCheck.messageId(b, seq));
-            consumers.received(DeliveryCheck.messageId(a, seq));
+            consumers.received(DeliveryCheck.messageId(b, seq), false, 0);
+            consumers.received(DeliveryCheck.messageId(a, seq), false, 0);
         }
 
         JsonNode sent = line(producers);
@@ -76,8 +76,8 @@ public class DeliveryCheckTest {
         long p = producers.newProducerId();
         sentAndAccepted(producers, p, 0);
         sentAndAccepted(producers, p, 1);
-        consumers.received(DeliveryCheck.messageId(p, 0));
-        consumers.received(DeliveryCheck.messageId(p, 0));
+        consumers.received(DeliveryCheck.messageId(p, 0), false, 0);
+        consumers.received(DeliveryCheck.messageId(p, 0), false, 0);
 
         JsonNode sent = line(producers);
         JsonNode got = line(consumers);
@@ -98,8 +98,8 @@ public class DeliveryCheckTest {
         long b = producers.newProducerId();
         sentAndAccepted(producers, a, 0);
         sentAndAccepted(producers, b, 0);
-        consumers.received(DeliveryCheck.messageId(a, 0));
-        consumers.received(DeliveryCheck.messageId(a, 0));
+        consumers.received(DeliveryCheck.messageId(a, 0), false, 0);
+        consumers.received(DeliveryCheck.messageId(a, 0), false, 0);
 
         JsonNode sent = line(producers);
         JsonNode got = line(consumers);
@@ -125,8 +125,8 @@ public class DeliveryCheckTest {
         }
         // (a, 0) and (b, 1) are lost; (a, 1) and (b, 0) come twice.
         for (int i = 0; i < 2; i++) {
-            consumers.received(DeliveryCheck.messageId(a, 1));
-            consumers.received(DeliveryCheck.messageId(b, 0));
+            consumers.received(DeliveryCheck.messageId(a, 1), false, 0);
+            consumers.received(DeliveryCheck.messageId(b, 0), false, 0);
         }
 
         JsonNode sent = line(producers);
@@ -143,9 +143,9 @@ public class DeliveryCheckTest {
         DeliveryCheck once = new DeliveryCheck();
         DeliveryCheck twice = new DeliveryCheck();
         UUID id = DeliveryCheck.messageId(once.newProducerId(), 7);
-        once.received(id);
-        twice.received(id);
-        twice.received(id);
+        once.received(id, false, 0);
+        twice.received(id, false, 0);
+        twice.received(id, false, 0);
 
         assertNotEquals("0000000000000000", line(twice).get("receivedHash").asText());
         assertNotEquals(
@@ -165,7 +165,7 @@ public class DeliveryCheckTest {
         producers.sent(p, 1);
         producers.refused(p, 1);
         producers.sent(p, 2);
-        consumers.received(DeliveryCheck.messageId(p, 2));
+        consumers.received(DeliveryCheck.messageId(p, 2), false, 0);
 
         JsonNode sent = line(producers);
         assertEquals(1, sent.get("accepted").asLong());
@@ -175,18 +175,66 @@ public class DeliveryCheckTest {
                 line(consumers).get("receivedHash").asText(), sent.get("inDoubtHash").asText());
     }
 
-    /** Tests that a delivery without a message id of the driver's own is unidentified. */
+    /**
+     * Tests that a delivery without a message id of the driver's own is unidentified, and counts
+     * as no first delivery or repeat.
+     */
     @Test
     public void aDeliveryWithoutTheDriversMessageIdIsUnidentified() throws Exception {
         DeliveryCheck consumers = new DeliveryCheck();
-        consumers.received(null);
-        consumers.received("order-1");
-        consumers.received(DeliveryCheck.messageId(1, 1));
+        consumers.received(null, false, 0);
+        consumers.received("order-1", true, 0);
+        consumers.received(DeliveryCheck.messageId(1, 1), true, 0);
 
         JsonNode got = line(consumers);
         assertEquals(1, got.get("received").asLong());
+        assertEquals(1, got.get("firstReceived").asLong());
+        assertEquals(0, got.get("uncountedRepeats").asLong());
         assertEquals(2, got.get("unidentified").asLong());
         assertEquals(3, consumers.deliveries());
+    }
+
+    /**
+     * Tests that the first deliveries' tally equals the accepted one, count and hash, when the
+     * broker marks each accepted message's first delivery first-acquirer and delivers one again,
+     * and that the received tally counts the repeat too.
+     */
+    @Test
+    public void firstDeliveriesMatchTheAcceptedMessagesBesideARepeat() throws Exception {
+        DeliveryCheck producers = new DeliveryCheck();
+        DeliveryCheck consumers = new DeliveryCheck();
+        long p = producers.newProducerId();
+        for (long seq = 0; seq < 3; seq++) {
+            sentAndAccepted(producers, p, seq);
+            consumers.received(DeliveryCheck.messageId(p, seq), true, 0);
+        }
+        // Message 1 again, after a failure cut its first delivery off.
+        consumers.received(DeliveryCheck.messageId(p, 1), false, 1);
+
+        JsonNode sent = line(producers);
+        JsonNode got = line(consumers);
+        assertEquals(4, got.get("received").asLong());
+        assertEquals(3, got.get("firstReceived").asLong());
+        assertEquals(sent.get("acceptedHash").asText(), got.get("firstReceivedHash").asText());
+        assertEquals(0, got.get("uncountedRepeats").asLong());
+    }
+
+    /**
+     * Tests that a repeat, a delivery not marked first-acquirer, counts as uncounted when its
+     * delivery-count is 0, and not when it has one.
+     */
+    @Test
+    public void aRepeatWithDeliveryCountZeroIsUncounted() throws Exception {
+        DeliveryCheck consumers = new DeliveryCheck();
+        UUID id = DeliveryCheck.messageId(consumers.newProducerId(), 0);
+        consumers.received(id, true, 0);
+        consumers.received(id, false, 0);
+        consumers.received(id, false, 2);
+
+        JsonNode got = line(consumers);
+        assertEquals(3, got.get("received").asLong());
+        assertEquals(1, got.get("firstReceived").asLong());
+        assertEquals(1, got.get("uncountedRepeats").asLong());
     }
 
     /** Tests that no two producers share an id, on one worker or on two. */
